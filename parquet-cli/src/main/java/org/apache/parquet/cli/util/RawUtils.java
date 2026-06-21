@@ -22,6 +22,7 @@ import static org.apache.parquet.bytes.BytesUtils.readIntLittleEndian;
 import static org.apache.parquet.hadoop.ParquetFileWriter.EFMAGIC;
 import static org.apache.parquet.hadoop.ParquetFileWriter.MAGIC;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonSerializer;
@@ -36,10 +37,13 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import org.apache.parquet.bytes.ByteBufferInputStream;
+import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.format.FileMetaData;
 import org.apache.parquet.format.Util;
 import org.apache.parquet.io.SeekableInputStream;
+import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
+import org.apache.parquet.schema.PrimitiveType;
 
 public class RawUtils {
 
@@ -86,8 +90,15 @@ public class RawUtils {
     mapper.configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true);
     mapper.registerModule(new JavaTimeModule());
     mapper.registerModule(new ParquetModule());
+    // Keep the experimental VECTOR accessors out of the footer JSON so the format stays stable.
+    mapper.addMixIn(GroupType.class, VectorAccessorsIgnoreMixin.class);
+    mapper.addMixIn(PrimitiveType.class, VectorAccessorsIgnoreMixin.class);
+    mapper.addMixIn(ColumnDescriptor.class, VectorAccessorsIgnoreMixin.class);
     return mapper;
   }
+
+  @JsonIgnoreProperties({"vectorLength", "vectorColumn"})
+  abstract static class VectorAccessorsIgnoreMixin {}
 
   static class ParquetModule extends SimpleModule {
 

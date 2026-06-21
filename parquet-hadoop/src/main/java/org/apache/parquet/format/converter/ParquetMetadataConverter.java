@@ -110,6 +110,7 @@ import org.apache.parquet.format.Type;
 import org.apache.parquet.format.TypeDefinedOrder;
 import org.apache.parquet.format.Uncompressed;
 import org.apache.parquet.format.VariantType;
+import org.apache.parquet.format.VectorType;
 import org.apache.parquet.format.XxHash;
 import org.apache.parquet.hadoop.metadata.BlockMetaData;
 import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
@@ -332,6 +333,9 @@ public class ParquetMetadataConverter {
       public void visit(GroupType groupType) {
         SchemaElement element = new SchemaElement(groupType.getName());
         element.setRepetition_type(toParquetRepetition(groupType.getRepetition()));
+        if (groupType.getRepetition() == Repetition.VECTOR) {
+          element.setVector_length(groupType.getVectorLength());
+        }
         if (groupType.getLogicalTypeAnnotation() != null) {
           element.setConverted_type(convertToConvertedType(groupType.getLogicalTypeAnnotation()));
           element.setLogicalType(convertToLogicalType(groupType.getLogicalTypeAnnotation()));
@@ -554,6 +558,11 @@ public class ParquetMetadataConverter {
     @Override
     public Optional<LogicalType> visit(LogicalTypeAnnotation.VariantLogicalTypeAnnotation variantLogicalType) {
       return of(LogicalTypes.VARIANT(variantLogicalType.getSpecVersion()));
+    }
+
+    @Override
+    public Optional<LogicalType> visit(LogicalTypeAnnotation.VectorLogicalTypeAnnotation vectorLogicalType) {
+      return of(LogicalType.VECTOR(new VectorType()));
     }
 
     @Override
@@ -1364,6 +1373,8 @@ public class ParquetMetadataConverter {
       case VARIANT:
         VariantType variant = type.getVARIANT();
         return LogicalTypeAnnotation.variantType(variant.getSpecification_version());
+      case VECTOR:
+        return LogicalTypeAnnotation.vectorType();
       default:
         throw new RuntimeException("Unknown logical type " + type);
     }
@@ -2019,6 +2030,16 @@ public class ParquetMetadataConverter {
         if (schemaElement.isSetType_length()) {
           primitiveBuilder.length(schemaElement.type_length);
         }
+        if (schemaElement.isSetVector_length()) {
+          throw new ParquetDecodingException(
+              "vector_length is only valid on a VECTOR group: " + schemaElement.name);
+        }
+        if (schemaElement.isSetLogicalType()
+            && getLogicalTypeAnnotation(schemaElement.logicalType)
+                instanceof LogicalTypeAnnotation.VectorLogicalTypeAnnotation) {
+          throw new ParquetDecodingException(
+              "VECTOR logical type is only valid on groups: " + schemaElement.name);
+        }
         if (schemaElement.isSetPrecision()) {
           primitiveBuilder.precision(schemaElement.precision);
         }
@@ -2040,13 +2061,12 @@ public class ParquetMetadataConverter {
         }
         childBuilder = primitiveBuilder;
       } else {
-        childBuilder = builder.group(fromParquetRepetition(schemaElement.repetition_type));
-        buildChildren(
-            (Types.GroupBuilder) childBuilder,
-            schema,
-            schemaElement.num_children,
-            columnOrders,
-            columnCount);
+        Types.GroupBuilder groupBuilder = builder.group(fromParquetRepetition(schemaElement.repetition_type));
+        if (schemaElement.isSetVector_length()) {
+          groupBuilder.vectorLength(schemaElement.getVector_length());
+        }
+        childBuilder = groupBuilder;
+        buildChildren(groupBuilder, schema, schemaElement.num_children, columnOrders, columnCount);
       }
 
       if (schemaElement.isSetLogicalType()) {

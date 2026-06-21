@@ -75,15 +75,15 @@ public class ColumnReadStoreImpl implements ColumnReadStore {
     PageReader pageReader = pageReadStore.getPageReader(path);
     Optional<PrimitiveIterator.OfLong> rowIndexes = pageReadStore.getRowIndexes();
     if (rowIndexes.isPresent()) {
-      return new SynchronizingColumnReader(path, pageReader, converter, writerVersion, rowIndexes.get());
+      return new SynchronizingColumnReader(path, pageReader, converter, writerVersion, rowIndexes.get(), -1L);
     } else {
-      return new ColumnReaderImpl(path, pageReader, converter, writerVersion);
+      return new ColumnReaderImpl(path, pageReader, converter, writerVersion, pageReadStore.getRowCount());
     }
   }
 
   private ColumnReaderImpl newMemColumnReader(ColumnDescriptor path, PageReader pageReader) {
     PrimitiveConverter converter = getPrimitiveConverter(path);
-    return new ColumnReaderImpl(path, pageReader, converter, writerVersion);
+    return new ColumnReaderImpl(path, pageReader, converter, writerVersion, pageReadStore.getRowCount());
   }
 
   private PrimitiveConverter getPrimitiveConverter(ColumnDescriptor path) {

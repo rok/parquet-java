@@ -111,6 +111,10 @@ public class TestTypeBuilders {
     PrimitiveType f3 = Types.optional(INT32).named("f3");
     String name = "group";
     for (Type.Repetition repetition : Type.Repetition.values()) {
+      // VECTOR groups require vectorLength and a specific shape; covered by TestVectorType.
+      if (repetition == Type.Repetition.VECTOR) {
+        continue;
+      }
       GroupType expected = new GroupType(repetition, name, f1, new GroupType(repetition, "g1", f2, f3));
       GroupType built = Types.buildGroup(repetition)
           .addField(f1)
@@ -156,6 +160,10 @@ public class TestTypeBuilders {
     for (PrimitiveTypeName type : types) {
       String name = type.toString() + "_";
       for (Type.Repetition repetition : Type.Repetition.values()) {
+        // VECTOR is only valid on groups; covered by TestVectorType.
+        if (repetition == Type.Repetition.VECTOR) {
+          continue;
+        }
         PrimitiveType expected = new PrimitiveType(repetition, type, name);
         PrimitiveType built = Types.primitive(type, repetition).named(name);
         Assert.assertEquals(expected, built);
@@ -180,6 +188,10 @@ public class TestTypeBuilders {
     String name = "fixed_";
     int len = 5;
     for (Type.Repetition repetition : Type.Repetition.values()) {
+      // VECTOR is only valid on groups; covered by TestVectorType.
+      if (repetition == Type.Repetition.VECTOR) {
+        continue;
+      }
       PrimitiveType expected = new PrimitiveType(repetition, FIXED_LEN_BYTE_ARRAY, len, name);
       PrimitiveType built = Types.primitive(FIXED_LEN_BYTE_ARRAY, repetition)
           .length(len)

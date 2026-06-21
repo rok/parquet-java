@@ -61,6 +61,9 @@ import org.apache.parquet.io.api.PrimitiveConverter;
 class SynchronizingColumnReader extends ColumnReaderBase {
 
   private final PrimitiveIterator.OfLong rowIndexes;
+  // EXPERIMENTAL: element slots per vector for a column under a VECTOR group, 0 otherwise.
+  private final int vectorLength;
+  private int valuesIntoVector;
   private long currentRow;
   private long targetRow;
   private long lastRowInPage;
@@ -71,9 +74,11 @@ class SynchronizingColumnReader extends ColumnReaderBase {
       PageReader pageReader,
       PrimitiveConverter converter,
       ParsedVersion writerVersion,
-      PrimitiveIterator.OfLong rowIndexes) {
-    super(path, pageReader, converter, writerVersion);
+      PrimitiveIterator.OfLong rowIndexes,
+      long rowCount) {
+    super(path, pageReader, converter, writerVersion, rowCount);
     this.rowIndexes = rowIndexes;
+    this.vectorLength = path.getVectorLength();
     targetRow = Long.MIN_VALUE;
     consume();
   }
@@ -91,23 +96,40 @@ class SynchronizingColumnReader extends ColumnReaderBase {
   @Override
   boolean skipRL(int rl) {
     ++valuesReadFromPage;
-    if (rl == 0) {
-      ++currentRow;
-      if (currentRow > targetRow) {
-        targetRow = rowIndexes.hasNext() ? rowIndexes.nextLong() : Long.MAX_VALUE;
+    if (vectorLength > 0) {
+      // VECTOR has no rep level: a new row begins every vectorLength values.
+      boolean vectorStart = valuesIntoVector == 0;
+      if (++valuesIntoVector == vectorLength) {
+        valuesIntoVector = 0;
       }
+      if (vectorStart) {
+        advanceRow();
+      }
+    } else if (rl == 0) {
+      advanceRow();
     }
     return currentRow < targetRow;
+  }
+
+  private void advanceRow() {
+    ++currentRow;
+    if (currentRow > targetRow) {
+      targetRow = rowIndexes.hasNext() ? rowIndexes.nextLong() : Long.MAX_VALUE;
+    }
   }
 
   @Override
   protected void newPageInitialized(DataPage page) {
     long firstRowIndex = page.getFirstRowIndex()
         .orElseThrow(() -> new IllegalArgumentException("Missing firstRowIndex for synchronizing values"));
+    // rowCount is logical rows (whole vectors for a VECTOR column), not element values; VECTOR synchronized
+    // reads therefore require the OffsetIndex.
     int rowCount = page.getIndexRowCount()
         .orElseThrow(() -> new IllegalArgumentException("Missing rowCount for synchronizing values"));
     currentRow = firstRowIndex - 1;
     lastRowInPage = firstRowIndex + rowCount - 1;
     valuesReadFromPage = 0;
+    // Pages never split a vector, so each page starts on a vector boundary.
+    valuesIntoVector = 0;
   }
 }

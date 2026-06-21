@@ -435,6 +435,10 @@ public class Types {
         Preconditions.checkArgument(length > 0, "Invalid FIXED_LEN_BYTE_ARRAY length: %s", length);
       }
 
+      Preconditions.checkArgument(
+          repetition != Type.Repetition.VECTOR,
+          "VECTOR repetition is only valid on the middle group of a VECTOR logical type");
+
       DecimalMetadata meta = decimalMetadata();
 
       // validate type annotations and required metadata
@@ -477,6 +481,12 @@ public class Types {
               public Optional<Boolean> visit(
                   LogicalTypeAnnotation.UnknownLogicalTypeAnnotation unknownLogicalType) {
                 return Optional.of(true);
+              }
+
+              @Override
+              public Optional<Boolean> visit(
+                  LogicalTypeAnnotation.VectorLogicalTypeAnnotation vectorLogicalType) {
+                throw new IllegalArgumentException("VECTOR logical type is only valid on groups");
               }
 
               @Override
@@ -706,8 +716,122 @@ public class Types {
     }
   }
 
+  /**
+   * A builder for the proposed 3-level {@code VECTOR} logical type:
+   * {@code <required|optional> group name (VECTOR) { vector group list [N] { <required|optional> T element; } }}.
+   */
+  public static class VectorBuilder<P> extends Builder<VectorBuilder<P>, P> {
+    private final PrimitiveTypeName primitiveType;
+    private final int vectorLength;
+    private int typeLength = NOT_SET;
+    private LogicalTypeAnnotation elementLogicalTypeAnnotation;
+    private Type.Repetition elementRepetition = Type.Repetition.REQUIRED;
+
+    private VectorBuilder(P parent, PrimitiveTypeName type, int vectorLength) {
+      super(parent);
+      this.primitiveType = type;
+      this.vectorLength = vectorLength;
+    }
+
+    private VectorBuilder(Class<P> returnType, PrimitiveTypeName type, int vectorLength) {
+      super(returnType);
+      this.primitiveType = type;
+      this.vectorLength = vectorLength;
+    }
+
+    @Override
+    protected VectorBuilder<P> self() {
+      return this;
+    }
+
+    /**
+     * Adds the length for a FIXED_LEN_BYTE_ARRAY element.
+     */
+    public VectorBuilder<P> length(int length) {
+      this.typeLength = length;
+      return this;
+    }
+
+    /**
+     * Makes vector elements optional.
+     */
+    public VectorBuilder<P> optionalElement() {
+      this.elementRepetition = Type.Repetition.OPTIONAL;
+      return this;
+    }
+
+    /**
+     * Makes vector elements required.
+     */
+    public VectorBuilder<P> requiredElement() {
+      this.elementRepetition = Type.Repetition.REQUIRED;
+      return this;
+    }
+
+    /**
+     * Adds a logical type annotation to the vector element.
+     */
+    public VectorBuilder<P> elementAs(LogicalTypeAnnotation type) {
+      this.elementLogicalTypeAnnotation = type;
+      return this;
+    }
+
+    /**
+     * Adds an original type annotation to the vector element.
+     */
+    @Deprecated
+    public VectorBuilder<P> elementAs(OriginalType type) {
+      this.elementLogicalTypeAnnotation = LogicalTypeAnnotation.fromOriginalType(type, null);
+      return this;
+    }
+
+    @Override
+    public VectorBuilder<P> as(LogicalTypeAnnotation type) {
+      Preconditions.checkArgument(
+          LogicalTypeAnnotation.vectorType().equals(type),
+          "VECTOR builder is already annotated with VECTOR; use elementAs(...) for the element type");
+      return this;
+    }
+
+    @Override
+    @Deprecated
+    public VectorBuilder<P> as(OriginalType type) {
+      throw new IllegalArgumentException("VECTOR has no OriginalType; use elementAs(...) for the element type");
+    }
+
+    @Override
+    protected GroupType build(String name) {
+      Preconditions.checkArgument(vectorLength > 0, "Invalid VECTOR length: %s", vectorLength);
+      // This helper intentionally follows the current Arrow prototype scope: fixed-width primitive elements.
+      Preconditions.checkArgument(
+          primitiveType != PrimitiveTypeName.BINARY,
+          "VECTOR helper requires a fixed-width primitive element type, got %s",
+          primitiveType);
+
+      PrimitiveBuilder<PrimitiveType> elementBuilder = Types.primitive(primitiveType, elementRepetition);
+      if (primitiveType == PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY) {
+        elementBuilder.length(typeLength);
+      }
+      if (elementLogicalTypeAnnotation != null) {
+        elementBuilder.as(elementLogicalTypeAnnotation);
+      }
+      PrimitiveType element = elementBuilder.named("element");
+      GroupType list = new GroupType(
+          Type.Repetition.VECTOR,
+          "list",
+          (LogicalTypeAnnotation) null,
+          Collections.singletonList(element),
+          null,
+          vectorLength);
+      return new GroupType(
+          repetition, name, LogicalTypeAnnotation.vectorType(), Collections.singletonList(list), id, 0);
+    }
+  }
+
   public abstract static class BaseGroupBuilder<P, THIS extends BaseGroupBuilder<P, THIS>> extends Builder<THIS, P> {
     protected final List<Type> fields;
+    private int vectorLength = NOT_SET;
+    private boolean vectorLengthAlreadySet;
 
     private BaseGroupBuilder(P parent) {
       super(parent);
@@ -724,6 +848,36 @@ public class Types {
 
     public PrimitiveBuilder<THIS> primitive(PrimitiveTypeName type, Type.Repetition repetition) {
       return new PrimitiveBuilder<>(self(), type).repetition(repetition);
+    }
+
+    /**
+     * Adds the vector length (element slots per parent occurrence) for a {@link Type.Repetition#VECTOR} group.
+     *
+     * @param vectorLength the number of element slots per vector value
+     * @return this builder for method chaining
+     */
+    public THIS vectorLength(int vectorLength) {
+      this.vectorLength = vectorLength;
+      this.vectorLengthAlreadySet = true;
+      return self();
+    }
+
+    /**
+     * EXPERIMENTAL: a builder for a required 3-level {@code VECTOR} logical type with a required primitive element.
+     *
+     * @param type         a fixed-width {@link PrimitiveTypeName}
+     * @param vectorLength element slots per vector (must be positive)
+     * @return a vector builder that returns this builder for additional fields
+     */
+    public VectorBuilder<THIS> vector(PrimitiveTypeName type, int vectorLength) {
+      return new VectorBuilder<>(self(), type, vectorLength).repetition(Type.Repetition.REQUIRED);
+    }
+
+    /**
+     * EXPERIMENTAL: a builder for an optional 3-level {@code VECTOR} logical type.
+     */
+    public VectorBuilder<THIS> optionalVector(PrimitiveTypeName type, int vectorLength) {
+      return new VectorBuilder<>(self(), type, vectorLength).repetition(Type.Repetition.OPTIONAL);
     }
 
     /**
@@ -820,10 +974,19 @@ public class Types {
 
     @Override
     protected GroupType build(String name) {
-      if (newLogicalTypeSet) {
-        return new GroupType(repetition, name, logicalTypeAnnotation, fields, id);
+      if (repetition == Type.Repetition.VECTOR) {
+        Preconditions.checkArgument(
+            vectorLengthAlreadySet && vectorLength > 0,
+            "VECTOR repetition requires a positive vectorLength: %s",
+            vectorLength);
       } else {
-        return new GroupType(repetition, name, getOriginalType(), fields, id);
+        Preconditions.checkArgument(
+            !vectorLengthAlreadySet, "vectorLength can only be set on a VECTOR repetition group");
+      }
+      if (newLogicalTypeSet) {
+        return new GroupType(repetition, name, logicalTypeAnnotation, fields, id, vectorLength);
+      } else {
+        return new GroupType(repetition, name, getOriginalType(), fields, id, vectorLength);
       }
     }
 
@@ -1491,6 +1654,24 @@ public class Types {
 
   public static PrimitiveBuilder<PrimitiveType> primitive(PrimitiveTypeName type, Type.Repetition repetition) {
     return new PrimitiveBuilder<>(PrimitiveType.class, type).repetition(repetition);
+  }
+
+  /**
+   * EXPERIMENTAL: a builder for a required 3-level {@code VECTOR} logical type with a required primitive element.
+   *
+   * @param type         a fixed-width {@link PrimitiveTypeName} for the elements
+   * @param vectorLength element slots per vector (must be positive)
+   * @return a {@link VectorBuilder}
+   */
+  public static VectorBuilder<GroupType> vector(PrimitiveTypeName type, int vectorLength) {
+    return new VectorBuilder<>(GroupType.class, type, vectorLength).repetition(Type.Repetition.REQUIRED);
+  }
+
+  /**
+   * EXPERIMENTAL: a builder for an optional 3-level {@code VECTOR} logical type.
+   */
+  public static VectorBuilder<GroupType> optionalVector(PrimitiveTypeName type, int vectorLength) {
+    return new VectorBuilder<>(GroupType.class, type, vectorLength).repetition(Type.Repetition.OPTIONAL);
   }
 
   /**

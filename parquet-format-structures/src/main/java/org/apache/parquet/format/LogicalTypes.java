@@ -41,6 +41,7 @@ public class LogicalTypes {
   public static final LogicalType UTF8 = LogicalType.STRING(new StringType());
   public static final LogicalType MAP = LogicalType.MAP(new MapType());
   public static final LogicalType LIST = LogicalType.LIST(new ListType());
+  public static final LogicalType VECTOR = LogicalType.VECTOR(new VectorType());
   public static final LogicalType ENUM = LogicalType.ENUM(new EnumType());
   public static final LogicalType DATE = LogicalType.DATE(new DateType());
   public static final LogicalType TIME_MILLIS = LogicalType.TIME(new TimeType(true, TimeUnits.MILLIS));

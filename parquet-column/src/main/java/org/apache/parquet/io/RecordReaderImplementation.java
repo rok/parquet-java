@@ -34,6 +34,7 @@ import org.apache.parquet.io.api.RecordConsumer;
 import org.apache.parquet.io.api.RecordMaterializer;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
+import org.apache.parquet.schema.Type;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -177,6 +178,12 @@ class RecordReaderImplementation<T> extends RecordReader<T> {
     public final PrimitiveColumnIO primitiveColumnIO;
     public final int maxDefinitionLevel;
     public final int maxRepetitionLevel;
+    // EXPERIMENTAL: element slots to materialize per record for a VECTOR column, 0 otherwise.
+    public final int vectorLength;
+    // The group-converter level of the VECTOR middle group, or -1 if this is not a VECTOR column.
+    public final int vectorGroupLevel;
+    // The definition level at which the VECTOR middle group is present, or -1 if this is not a VECTOR column.
+    public final int vectorGroupDefinitionLevel;
     public final PrimitiveTypeName primitive;
     public final ColumnReader column;
     public final String[] fieldPath; // indexed by currentLevel
@@ -204,6 +211,10 @@ class RecordReaderImplementation<T> extends RecordReader<T> {
       this.primitiveColumnIO = primitiveColumnIO;
       this.maxDefinitionLevel = primitiveColumnIO.getDefinitionLevel();
       this.maxRepetitionLevel = primitiveColumnIO.getRepetitionLevel();
+      this.vectorLength = primitiveColumnIO.getColumnDescriptor().getVectorLength();
+      ColumnIO vectorGroup = findVectorGroup(primitiveColumnIO);
+      this.vectorGroupLevel = vectorGroup == null ? -1 : vectorGroup.getFieldPath().length - 1;
+      this.vectorGroupDefinitionLevel = vectorGroup == null ? -1 : vectorGroup.getDefinitionLevel();
       this.column = column;
       this.nextLevel = nextLevel;
       this.groupConverterPath = groupConverterPath;
@@ -213,6 +224,19 @@ class RecordReaderImplementation<T> extends RecordReader<T> {
       this.primitiveField = fieldPath[fieldPath.length - 1];
       this.indexFieldPath = primitiveColumnIO.getIndexFieldPath();
       this.primitiveFieldIndex = indexFieldPath[indexFieldPath.length - 1];
+    }
+
+    private static ColumnIO findVectorGroup(PrimitiveColumnIO primitiveColumnIO) {
+      if (primitiveColumnIO.getColumnDescriptor().getVectorLength() <= 0) {
+        return null;
+      }
+      for (ColumnIO columnIO : primitiveColumnIO.getPath()) {
+        if (columnIO.getType().isRepetition(Type.Repetition.VECTOR)) {
+          return columnIO;
+        }
+      }
+      throw new ParquetEncodingException("VECTOR column has vector_length but no VECTOR group: "
+          + Arrays.toString(primitiveColumnIO.getFieldPath()));
     }
 
     public int getDepth(int definitionLevel) {
@@ -412,19 +436,69 @@ class RecordReaderImplementation<T> extends RecordReader<T> {
     State currentState = states[0];
     do {
       ColumnReader columnReader = currentState.column;
-      int d = columnReader.getCurrentDefinitionLevel();
-      // creating needed nested groups until the current field (opening tags)
-      int depth = currentState.definitionLevelToDepth[d];
-      for (; currentLevel <= depth; ++currentLevel) {
-        currentState.groupConverterPath[currentLevel].start();
+      if (currentState.vectorLength > 0) {
+        boolean vectorPresent = false;
+        int absentVectorDefinitionLevel = -1;
+        for (int v = 0; v < currentState.vectorLength; ++v) {
+          int d = columnReader.getCurrentDefinitionLevel();
+          boolean slotVectorPresent = d >= currentState.vectorGroupDefinitionLevel;
+          if (v == 0) {
+            vectorPresent = slotVectorPresent;
+            if (!vectorPresent) {
+              absentVectorDefinitionLevel = d;
+            }
+          } else if (slotVectorPresent != vectorPresent
+              || (!vectorPresent && d != absentVectorDefinitionLevel)) {
+            throw new ParquetDecodingException("VECTOR column " + Arrays.toString(currentState.fieldPath)
+                + " has inconsistent definition levels within one vector: first slot "
+                + (vectorPresent
+                    ? "present"
+                    : "absent at definition level " + absentVectorDefinitionLevel)
+                + ", slot " + v + " has definition level " + d);
+          }
+
+          // Create needed nested groups until the current field. A present VECTOR slot always materializes
+          // the
+          // middle list group, even when the primitive element is null.
+          int depth = currentState.definitionLevelToDepth[d];
+          if (slotVectorPresent) {
+            depth = Math.max(depth, currentState.vectorGroupLevel);
+          }
+          for (; currentLevel <= depth; ++currentLevel) {
+            currentState.groupConverterPath[currentLevel].start();
+          }
+          // currentLevel = depth + 1 at this point
+          // set the current value
+          if (slotVectorPresent && d >= currentState.maxDefinitionLevel) {
+            // not null
+            columnReader.writeCurrentValueToConverter();
+          }
+          columnReader.consume();
+
+          // Close the VECTOR middle group after each present element slot, while keeping the outer VECTOR
+          // logical
+          // group and any ancestors open until all slots in the vector have been materialized.
+          if (slotVectorPresent && v + 1 < currentState.vectorLength) {
+            for (; currentLevel > currentState.vectorGroupLevel; currentLevel--) {
+              currentState.groupConverterPath[currentLevel - 1].end();
+            }
+          }
+        }
+      } else {
+        int d = columnReader.getCurrentDefinitionLevel();
+        // creating needed nested groups until the current field (opening tags)
+        int depth = currentState.definitionLevelToDepth[d];
+        for (; currentLevel <= depth; ++currentLevel) {
+          currentState.groupConverterPath[currentLevel].start();
+        }
+        // currentLevel = depth + 1 at this point
+        // set the current value
+        if (d >= currentState.maxDefinitionLevel) {
+          // not null
+          columnReader.writeCurrentValueToConverter();
+        }
+        columnReader.consume();
       }
-      // currentLevel = depth + 1 at this point
-      // set the current value
-      if (d >= currentState.maxDefinitionLevel) {
-        // not null
-        columnReader.writeCurrentValueToConverter();
-      }
-      columnReader.consume();
 
       int nextR = currentState.maxRepetitionLevel == 0 ? 0 : columnReader.getCurrentRepetitionLevel();
       // level to go to close current groups

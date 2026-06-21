@@ -127,11 +127,19 @@ class InternalParquetRecordWriter<T> {
 
   public void close() throws IOException, InterruptedException {
     if (!closed) {
-      try {
-        if (aborted) {
-          parquetFileWriter.abort();
-          return;
+      if (aborted) {
+        parquetFileWriter.abort();
+        if (columnStore != null) {
+          columnStore.abort();
         }
+        try {
+          AutoCloseables.uncheckedClose(columnStore, pageStore, bloomFilterWriteStore, parquetFileWriter);
+        } finally {
+          closed = true;
+        }
+        return;
+      }
+      try {
         flushRowGroupToStore();
         FinalizedWriteContext finalWriteContext = writeSupport.finalizeWrite();
         Map<String, String> finalMetadata = new HashMap<String, String>(extraMetaData);
@@ -161,6 +169,9 @@ class InternalParquetRecordWriter<T> {
       checkBlockSizeReached();
     } catch (Throwable t) {
       aborted = true;
+      if (columnStore != null) {
+        columnStore.abort();
+      }
       throw t;
     }
   }

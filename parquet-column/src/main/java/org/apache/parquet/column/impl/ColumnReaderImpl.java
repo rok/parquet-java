@@ -39,7 +39,16 @@ public class ColumnReaderImpl extends ColumnReaderBase {
    */
   public ColumnReaderImpl(
       ColumnDescriptor path, PageReader pageReader, PrimitiveConverter converter, ParsedVersion writerVersion) {
-    super(path, pageReader, converter, writerVersion);
+    this(path, pageReader, converter, writerVersion, -1L);
+  }
+
+  ColumnReaderImpl(
+      ColumnDescriptor path,
+      PageReader pageReader,
+      PrimitiveConverter converter,
+      ParsedVersion writerVersion,
+      long rowCount) {
+    super(path, pageReader, converter, writerVersion, rowCount);
     consume();
   }
 

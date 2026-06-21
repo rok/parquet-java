@@ -31,6 +31,7 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import org.apache.parquet.example.Paper;
+import org.apache.parquet.io.InvalidRecordException;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.junit.Test;
 
@@ -53,6 +54,20 @@ public class TestMessageType {
     assertEquals(0, schema.getMaxDefinitionLevel("DocId"));
     assertEquals(1, schema.getMaxDefinitionLevel("Links"));
     assertEquals(2, schema.getMaxDefinitionLevel("Links", "Backward"));
+  }
+
+  @Test
+  public void testCheckContainsReportsGroupPrimitiveMismatchAsInvalidRecord() {
+    MessageType fileSchema =
+        new MessageType("root", new GroupType(OPTIONAL, "g", new PrimitiveType(REQUIRED, BINARY, "element")));
+    MessageType requestedSchema = new MessageType("root", new PrimitiveType(OPTIONAL, BINARY, "g"));
+
+    try {
+      fileSchema.checkContains(requestedSchema);
+      fail("expected an InvalidRecordException for projecting a primitive where the file has a group");
+    } catch (InvalidRecordException e) {
+      assertTrue(e.getMessage().contains("optional binary g found: expected optional group g"));
+    }
   }
 
   @Test

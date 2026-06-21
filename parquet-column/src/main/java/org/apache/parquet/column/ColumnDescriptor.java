@@ -32,6 +32,8 @@ public class ColumnDescriptor implements Comparable<ColumnDescriptor> {
   private final PrimitiveType type;
   private final int maxRep;
   private final int maxDef;
+  // EXPERIMENTAL: element slots per vector for a column under a VECTOR group, 0 otherwise.
+  private final int vectorLength;
 
   /**
    * @param path   the path to the leaf field in the schema
@@ -65,10 +67,23 @@ public class ColumnDescriptor implements Comparable<ColumnDescriptor> {
    * @param maxDef the maximum definition level for that path
    */
   public ColumnDescriptor(String[] path, PrimitiveType type, int maxRep, int maxDef) {
+    this(path, type, maxRep, maxDef, 0);
+  }
+
+  /**
+   * @param path         the path to the leaf field in the schema
+   * @param type         the type of the field
+   * @param maxRep       the maximum repetition level for that path
+   * @param maxDef       the maximum definition level for that path
+   * @param vectorLength the number of element slots per vector value for a column under a
+   *                     {@link Type.Repetition#VECTOR} group, or 0 if the column is not a vector
+   */
+  public ColumnDescriptor(String[] path, PrimitiveType type, int maxRep, int maxDef, int vectorLength) {
     this.path = path;
     this.type = type;
     this.maxRep = maxRep;
     this.maxDef = maxDef;
+    this.vectorLength = vectorLength;
   }
 
   /**
@@ -117,6 +132,23 @@ public class ColumnDescriptor implements Comparable<ColumnDescriptor> {
     return type;
   }
 
+  /**
+   * @return the number of element slots per vector for a column under a {@link Type.Repetition#VECTOR} group,
+   *         or 0 if not a vector
+   */
+  public int getVectorLength() {
+    return vectorLength;
+  }
+
+  /**
+   * @return whether this column is under a {@link Type.Repetition#VECTOR} group
+   */
+  public boolean isVectorColumn() {
+    return vectorLength > 0;
+  }
+
+  // Identity is path-only (type/maxRep/maxDef/vectorLength are intentionally excluded): page stores key on
+  // ColumnDescriptor and look up across file vs requested schemas where only the path is guaranteed to match.
   @Override
   public int hashCode() {
     return Arrays.hashCode(path);

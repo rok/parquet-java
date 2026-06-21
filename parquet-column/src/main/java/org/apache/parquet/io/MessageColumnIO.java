@@ -46,7 +46,9 @@ import org.apache.parquet.filter2.recordlevel.IncrementallyUpdatedFilterPredicat
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.io.api.RecordConsumer;
 import org.apache.parquet.io.api.RecordMaterializer;
+import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.Type;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -201,6 +203,7 @@ public class MessageColumnIO extends GroupColumnIO {
 
     // track at each level of depth, which fields are written, so nulls can be inserted for the unwritten fields
     private final FieldsMarker[] fieldsWritten;
+    private final int[] fieldValueCount;
     private final int[] r;
     private final ColumnWriter[] columnWriters;
 
@@ -209,6 +212,10 @@ public class MessageColumnIO extends GroupColumnIO {
      * Instead of using recursion calls, all the leaves can be called directly without traversing the sub tree of the group node
      */
     private Map<GroupColumnIO, List<ColumnWriter>> groupToLeafWriter = new HashMap<>();
+
+    private Map<ColumnWriter, Integer> writerToVectorLength = new HashMap<>();
+    private Map<ColumnWriter, Integer> writerToVectorGroupDepth = new HashMap<>();
+    private boolean hasVectorColumns;
 
     /*
      * Cache nulls for each group node. It only stores the repetition level, since the definition level
@@ -219,11 +226,24 @@ public class MessageColumnIO extends GroupColumnIO {
     private boolean emptyField = true;
 
     private void buildGroupToLeafWriterMap(PrimitiveColumnIO primitive, ColumnWriter writer) {
+      int vectorLength = primitive.getColumnDescriptor().getVectorLength();
+      writerToVectorLength.put(writer, vectorLength);
+      writerToVectorGroupDepth.put(writer, vectorGroupDepth(primitive));
+      hasVectorColumns |= vectorLength > 0;
       GroupColumnIO parent = primitive.getParent();
       do {
         getLeafWriters(parent).add(writer);
         parent = parent.getParent();
       } while (parent != null);
+    }
+
+    private int vectorGroupDepth(PrimitiveColumnIO primitive) {
+      for (ColumnIO columnIO : primitive.getPath()) {
+        if (columnIO.getType().isRepetition(Type.Repetition.VECTOR)) {
+          return columnIO.getFieldPath().length;
+        }
+      }
+      return Integer.MAX_VALUE;
     }
 
     private List<ColumnWriter> getLeafWriters(GroupColumnIO group) {
@@ -247,6 +267,7 @@ public class MessageColumnIO extends GroupColumnIO {
       for (int i = 0; i < maxDepth; i++) {
         fieldsWritten[i] = new FieldsMarker();
       }
+      fieldValueCount = new int[maxDepth];
       r = new int[maxDepth];
     }
 
@@ -292,7 +313,7 @@ public class MessageColumnIO extends GroupColumnIO {
 
       // We need to flush the cached null values before ending the record to ensure that everything is sent to the
       // writer before the current page would be closed
-      if (columns.isColumnFlushNeeded()) {
+      if (hasVectorColumns || columns.isColumnFlushNeeded()) {
         flush();
       }
 
@@ -305,7 +326,13 @@ public class MessageColumnIO extends GroupColumnIO {
     public void startField(String field, int index) {
       try {
         if (DEBUG) log("startField({}, {})", field, index);
-        currentColumnIO = ((GroupColumnIO) currentColumnIO).getChild(index);
+        ColumnIO nextColumnIO = ((GroupColumnIO) currentColumnIO).getChild(index);
+        if (fieldsWritten[currentLevel].isWritten(index) && isVectorField(nextColumnIO)) {
+          throw new ParquetEncodingException("VECTOR field " + Arrays.toString(nextColumnIO.getFieldPath())
+              + " was written more than once");
+        }
+        currentColumnIO = nextColumnIO;
+        fieldValueCount[currentLevel] = 0;
         emptyField = true;
         if (DEBUG) printState();
       } catch (RuntimeException e) {
@@ -316,11 +343,13 @@ public class MessageColumnIO extends GroupColumnIO {
     @Override
     public void endField(String field, int index) {
       if (DEBUG) log("endField({}, {})", field, index);
+      ColumnIO fieldColumnIO = currentColumnIO;
       currentColumnIO = currentColumnIO.getParent();
       if (emptyField) {
         throw new ParquetEncodingException(
             "empty fields are illegal, the field should be ommited completely instead");
       }
+      validateVectorCardinality(fieldColumnIO, fieldValueCount[currentLevel]);
       fieldsWritten[currentLevel].markWritten(index);
       r[currentLevel] = currentLevel == 0 ? 0 : r[currentLevel - 1];
       if (DEBUG) printState();
@@ -332,6 +361,25 @@ public class MessageColumnIO extends GroupColumnIO {
         if (!fieldsWritten[currentLevel].isWritten(i)) {
           try {
             ColumnIO undefinedField = ((GroupColumnIO) currentColumnIO).getChild(i);
+            if (undefinedField.getType().getLogicalTypeAnnotation()
+                    instanceof LogicalTypeAnnotation.VectorLogicalTypeAnnotation
+                && undefinedField.getType().isRepetition(Type.Repetition.REQUIRED)) {
+              throw new ParquetEncodingException("required VECTOR field "
+                  + Arrays.toString(undefinedField.getFieldPath()) + " is missing");
+            }
+            if (undefinedField.getType().isRepetition(Type.Repetition.VECTOR)) {
+              throw new ParquetEncodingException("VECTOR field "
+                  + Arrays.toString(undefinedField.getFieldPath())
+                  + " must contain exactly "
+                  + undefinedField.getType().asGroupType().getVectorLength()
+                  + " element groups but had 0");
+            }
+            if (undefinedField.getType().isRepetition(Type.Repetition.REQUIRED)
+                && hasVectorAncestor(undefinedField)) {
+              throw new ParquetEncodingException(
+                  "required field " + Arrays.toString(undefinedField.getFieldPath())
+                      + " is missing inside VECTOR field");
+            }
             int d = currentColumnIO.getDefinitionLevel();
             if (DEBUG)
               log(Arrays.toString(undefinedField.getFieldPath()) + ".writeNull(" + r[currentLevel] + ","
@@ -358,6 +406,48 @@ public class MessageColumnIO extends GroupColumnIO {
       }
     }
 
+    private boolean isVectorField(ColumnIO field) {
+      return field.getType().isRepetition(Type.Repetition.VECTOR)
+          || field.getType().getLogicalTypeAnnotation()
+              instanceof LogicalTypeAnnotation.VectorLogicalTypeAnnotation;
+    }
+
+    private boolean hasVectorAncestor(ColumnIO field) {
+      ColumnIO current = field;
+      while (current != null) {
+        if (isVectorField(current)) {
+          return true;
+        }
+        current = current.getParent();
+      }
+      return false;
+    }
+
+    private void incrementFieldValueCount(ColumnIO field) {
+      int count = ++fieldValueCount[currentLevel];
+      if (field.getType().getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.VectorLogicalTypeAnnotation
+          && count > 1) {
+        throw new ParquetEncodingException("VECTOR field " + Arrays.toString(field.getFieldPath())
+            + " can not contain more than one vector");
+      }
+      if (field.getType().isRepetition(Type.Repetition.VECTOR)
+          && count > field.getType().asGroupType().getVectorLength()) {
+        throw new ParquetEncodingException(
+            "VECTOR field " + Arrays.toString(field.getFieldPath()) + " has more than its vector length ("
+                + field.getType().asGroupType().getVectorLength() + ") values");
+      }
+    }
+
+    private void validateVectorCardinality(ColumnIO field, int count) {
+      if (field.getType().isRepetition(Type.Repetition.VECTOR)) {
+        int vectorLength = field.getType().asGroupType().getVectorLength();
+        if (count != vectorLength) {
+          throw new ParquetEncodingException("VECTOR field " + Arrays.toString(field.getFieldPath())
+              + " must contain exactly " + vectorLength + " element groups but had " + count);
+        }
+      }
+    }
+
     private void cacheNullForGroup(GroupColumnIO group, int r) {
       IntArrayList nulls = groupNullCache.get(group);
       if (nulls == null) {
@@ -372,10 +462,16 @@ public class MessageColumnIO extends GroupColumnIO {
       if (nullCache == null || nullCache.isEmpty()) return;
 
       int parentDefinitionLevel = group.getParent().getDefinitionLevel();
+      int groupDepth = group.getFieldPath().length;
       for (ColumnWriter leafWriter : groupToLeafWriter.get(group)) {
+        int vectorLength = writerToVectorLength.getOrDefault(leafWriter, 0);
+        int vectorGroupDepth = writerToVectorGroupDepth.getOrDefault(leafWriter, Integer.MAX_VALUE);
+        int nullSlots = vectorLength > 0 && groupDepth <= vectorGroupDepth ? vectorLength : 1;
         for (IntIterator iter = nullCache.iterator(); iter.hasNext(); ) {
           int repetitionLevel = iter.nextInt();
-          leafWriter.writeNull(repetitionLevel, parentDefinitionLevel);
+          for (int i = 0; i < nullSlots; i++) {
+            leafWriter.writeNull(repetitionLevel, parentDefinitionLevel);
+          }
         }
       }
       nullCache.clear();
@@ -390,6 +486,7 @@ public class MessageColumnIO extends GroupColumnIO {
     public void startGroup() {
       if (DEBUG) log("startGroup()");
       GroupColumnIO group = (GroupColumnIO) currentColumnIO;
+      incrementFieldValueCount(group);
 
       // current group is not null, need to flush all the nulls that were cached before
       if (hasNullCache(group)) {
@@ -439,6 +536,7 @@ public class MessageColumnIO extends GroupColumnIO {
     @Override
     public void addInteger(int value) {
       if (DEBUG) log("addInt({})", value);
+      incrementFieldValueCount(currentColumnIO);
       emptyField = false;
       getColumnWriter().write(value, r[currentLevel], currentColumnIO.getDefinitionLevel());
 
@@ -449,6 +547,7 @@ public class MessageColumnIO extends GroupColumnIO {
     @Override
     public void addLong(long value) {
       if (DEBUG) log("addLong({})", value);
+      incrementFieldValueCount(currentColumnIO);
       emptyField = false;
       getColumnWriter().write(value, r[currentLevel], currentColumnIO.getDefinitionLevel());
 
@@ -459,6 +558,7 @@ public class MessageColumnIO extends GroupColumnIO {
     @Override
     public void addBoolean(boolean value) {
       if (DEBUG) log("addBoolean({})", value);
+      incrementFieldValueCount(currentColumnIO);
       emptyField = false;
       getColumnWriter().write(value, r[currentLevel], currentColumnIO.getDefinitionLevel());
 
@@ -469,6 +569,7 @@ public class MessageColumnIO extends GroupColumnIO {
     @Override
     public void addBinary(Binary value) {
       if (DEBUG) log("addBinary({} bytes)", value.length());
+      incrementFieldValueCount(currentColumnIO);
       emptyField = false;
       getColumnWriter().write(value, r[currentLevel], currentColumnIO.getDefinitionLevel());
 
@@ -479,6 +580,7 @@ public class MessageColumnIO extends GroupColumnIO {
     @Override
     public void addFloat(float value) {
       if (DEBUG) log("addFloat({})", value);
+      incrementFieldValueCount(currentColumnIO);
       emptyField = false;
       getColumnWriter().write(value, r[currentLevel], currentColumnIO.getDefinitionLevel());
 
@@ -489,6 +591,7 @@ public class MessageColumnIO extends GroupColumnIO {
     @Override
     public void addDouble(double value) {
       if (DEBUG) log("addDouble({})", value);
+      incrementFieldValueCount(currentColumnIO);
       emptyField = false;
       getColumnWriter().write(value, r[currentLevel], currentColumnIO.getDefinitionLevel());
 

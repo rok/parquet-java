@@ -101,6 +101,19 @@ public abstract class Type {
       public boolean isMoreRestrictiveThan(Repetition other) {
         return false;
       }
+    },
+    /**
+     * EXPERIMENTAL: a fixed-size vector group. It expands each parent occurrence into exactly
+     * {@code vectorLength} element slots and, unlike {@link #REPEATED}, adds no repetition or definition level.
+     * Only valid on the middle group of a 3-level {@code VECTOR} logical type. See
+     * {@link GroupType#getVectorLength()}.
+     */
+    VECTOR {
+      @Override
+      public boolean isMoreRestrictiveThan(Repetition other) {
+        // A vector is a distinct, dense shape, comparable only to itself.
+        return other != VECTOR;
+      }
     };
 
     /**
@@ -115,6 +128,23 @@ public abstract class Type {
      */
     public static Repetition leastRestrictive(Repetition... repetitions) {
       boolean hasOptional = false;
+
+      // VECTOR only merges with itself: all-VECTOR yields VECTOR; a mix with any other repetition is rejected.
+      boolean anyVector = false;
+      boolean allVector = repetitions.length > 0;
+      for (Repetition repetition : repetitions) {
+        if (repetition == VECTOR) {
+          anyVector = true;
+        } else {
+          allVector = false;
+        }
+      }
+      if (allVector) {
+        return VECTOR;
+      }
+      if (anyVector) {
+        throw new IllegalArgumentException("VECTOR repetition cannot be merged with other repetitions");
+      }
 
       for (Repetition repetition : repetitions) {
         if (repetition == REPEATED) {

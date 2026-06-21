@@ -19,7 +19,6 @@
 package org.apache.parquet.io;
 
 import static org.apache.parquet.schema.Type.Repetition.REPEATED;
-import static org.apache.parquet.schema.Type.Repetition.REQUIRED;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -27,6 +26,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import org.apache.parquet.schema.GroupType;
+import org.apache.parquet.schema.Type.Repetition;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -71,12 +71,29 @@ public class GroupColumnIO extends ColumnIO {
       child.setLevels(
           // the type repetition level increases whenever there's a possible repetition
           child.getType().isRepetition(REPEATED) ? r + 1 : r,
-          // the type definition level increases whenever a field can be missing (not required)
-          !child.getType().isRepetition(REQUIRED) ? d + 1 : d,
+          // OPTIONAL/REPEATED add a definition level; REQUIRED and (dense) VECTOR add none.
+          d + definitionLevelIncrement(child.getType().getRepetition()),
           newFieldPath,
           newIndexFieldPath,
           newRepetition,
           newPath);
+    }
+  }
+
+  /**
+   * @return the definition level a child adds: 0 for dense repetitions (REQUIRED, VECTOR), 1 for OPTIONAL and
+   *     REPEATED. The explicit switch makes a new repetition type fail fast rather than default to 0.
+   */
+  private static int definitionLevelIncrement(Repetition repetition) {
+    switch (repetition) {
+      case REQUIRED:
+      case VECTOR:
+        return 0;
+      case OPTIONAL:
+      case REPEATED:
+        return 1;
+      default:
+        throw new IllegalArgumentException("Unknown repetition: " + repetition);
     }
   }
 

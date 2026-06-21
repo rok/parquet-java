@@ -32,6 +32,8 @@ import java.util.Arrays;
 import java.util.Deque;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.io.api.RecordConsumer;
+import org.apache.parquet.schema.GroupType;
+import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.apache.parquet.schema.Type;
@@ -52,6 +54,8 @@ public class ValidatingRecordConsumer extends RecordConsumer {
   private Deque<Integer> fields = new ArrayDeque<>();
   private Deque<Integer> previousField = new ArrayDeque<>();
   private Deque<Integer> fieldValueCount = new ArrayDeque<>();
+  // Whether the schema has any VECTOR group; when false, endField skips its per-field type lookup.
+  private final boolean schemaHasVector;
 
   /**
    * @param delegate the consumer to pass down the event to
@@ -60,6 +64,20 @@ public class ValidatingRecordConsumer extends RecordConsumer {
   public ValidatingRecordConsumer(RecordConsumer delegate, MessageType schema) {
     this.delegate = delegate;
     this.types.push(schema);
+    this.schemaHasVector = containsVector(schema);
+  }
+
+  private static boolean containsVector(GroupType group) {
+    for (Type field : group.getFields()) {
+      if (field.isRepetition(Repetition.VECTOR)
+          || field.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.VectorLogicalTypeAnnotation) {
+        return true;
+      }
+      if (!field.isPrimitive() && containsVector(field.asGroupType())) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -99,7 +117,8 @@ public class ValidatingRecordConsumer extends RecordConsumer {
   private void validateMissingFields(int index) {
     for (int i = previousField.peek() + 1; i < index; i++) {
       Type type = types.peek().asGroupType().getType(i);
-      if (type.isRepetition(Repetition.REQUIRED)) {
+      // VECTOR is dense, so (like REQUIRED) it must be present in every record.
+      if (type.isRepetition(Repetition.REQUIRED) || type.isRepetition(Repetition.VECTOR)) {
         throw new InvalidRecordException("required field is missing " + type);
       }
     }
@@ -111,7 +130,19 @@ public class ValidatingRecordConsumer extends RecordConsumer {
   @Override
   public void endField(String field, int index) {
     delegate.endField(field, index);
-    fieldValueCount.pop();
+    int count = fieldValueCount.pop();
+    // A VECTOR group must carry exactly vector_length element groups per vector (validate() checks the upper bound;
+    // this catches a partial vector). Skip the lookup when the schema has no VECTOR field.
+    if (schemaHasVector) {
+      Type currentType = types.peek().asGroupType().getType(index);
+      if (currentType.isRepetition(Repetition.VECTOR)) {
+        int vectorLength = currentType.asGroupType().getVectorLength();
+        if (count != vectorLength) {
+          throw new InvalidRecordException("vector field " + field + " must have exactly " + vectorLength
+              + " element groups but had " + count);
+        }
+      }
+    }
     previousField.push(fields.pop());
   }
 
@@ -120,8 +151,12 @@ public class ValidatingRecordConsumer extends RecordConsumer {
    */
   @Override
   public void startGroup() {
+    Type currentType = types.peek().asGroupType().getType(fields.peek());
+    int c = fieldValueCount.pop() + 1;
+    fieldValueCount.push(c);
+    validateCardinality(currentType, c);
     previousField.push(-1);
-    types.push(types.peek().asGroupType().getType(fields.peek()));
+    types.push(currentType);
     delegate.startGroup();
   }
 
@@ -144,24 +179,40 @@ public class ValidatingRecordConsumer extends RecordConsumer {
     delegate.flush();
   }
 
-  private void validate(PrimitiveTypeName p) {
-    Type currentType = types.peek().asGroupType().getType(fields.peek());
-    int c = fieldValueCount.pop() + 1;
-    fieldValueCount.push(c);
-    LOG.debug("validate {} for {}", p, currentType.getName());
+  /** Upper-bound half of the VECTOR cardinality check; the exact lower bound is in {@link #endField}. */
+  private static void checkVectorUpperBound(Type currentType, int count) {
+    int vectorLength = currentType.asGroupType().getVectorLength();
+    if (count > vectorLength) {
+      throw new InvalidRecordException("vector field " + currentType.getName()
+          + " has more than its vector length (" + vectorLength + ") values");
+    }
+  }
+
+  private static void validateCardinality(Type currentType, int count) {
     switch (currentType.getRepetition()) {
       case OPTIONAL:
       case REQUIRED:
-        if (c > 1) {
+        if (count > 1) {
           throw new InvalidRecordException("repeated value when the type is not repeated in " + currentType);
         }
         break;
       case REPEATED:
         break;
+      case VECTOR:
+        checkVectorUpperBound(currentType, count);
+        break;
       default:
         throw new InvalidRecordException(
             "unknown repetition " + currentType.getRepetition() + " in " + currentType);
     }
+  }
+
+  private void validate(PrimitiveTypeName p) {
+    Type currentType = types.peek().asGroupType().getType(fields.peek());
+    int c = fieldValueCount.pop() + 1;
+    fieldValueCount.push(c);
+    LOG.debug("validate {} for {}", p, currentType.getName());
+    validateCardinality(currentType, c);
     if (!currentType.isPrimitive() || currentType.asPrimitiveType().getPrimitiveTypeName() != p) {
       throw new InvalidRecordException("expected type " + p + " but got " + currentType);
     }
@@ -172,19 +223,7 @@ public class ValidatingRecordConsumer extends RecordConsumer {
     int c = fieldValueCount.pop() + 1;
     fieldValueCount.push(c);
     if (LOG.isDebugEnabled()) LOG.debug("validate " + Arrays.toString(ptypes) + " for " + currentType.getName());
-    switch (currentType.getRepetition()) {
-      case OPTIONAL:
-      case REQUIRED:
-        if (c > 1) {
-          throw new InvalidRecordException("repeated value when the type is not repeated in " + currentType);
-        }
-        break;
-      case REPEATED:
-        break;
-      default:
-        throw new InvalidRecordException(
-            "unknown repetition " + currentType.getRepetition() + " in " + currentType);
-    }
+    validateCardinality(currentType, c);
     if (!currentType.isPrimitive()) {
       throw new InvalidRecordException("expected type in " + Arrays.toString(ptypes) + " but got " + currentType);
     }

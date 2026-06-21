@@ -67,6 +67,12 @@ public interface ColumnWriteStore extends AutoCloseable {
   public abstract void close();
 
   /**
+   * Marks this write store as aborted. Implementations should release resources on {@link #close()} without
+   * flushing any buffered data.
+   */
+  default void abort() {}
+
+  /**
    * Returns whether flushing the possibly cached values (or nulls) to the underlying column writers is necessary,
    * because the pages might be closed after the next invocation of {@link #endRecord()}.
    *

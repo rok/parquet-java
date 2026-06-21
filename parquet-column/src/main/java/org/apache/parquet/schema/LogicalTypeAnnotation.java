@@ -58,6 +58,12 @@ public abstract class LogicalTypeAnnotation {
         return listType();
       }
     },
+    VECTOR {
+      @Override
+      protected LogicalTypeAnnotation fromString(List<String> params) {
+        return vectorType();
+      }
+    },
     VARIANT {
       @Override
       protected LogicalTypeAnnotation fromString(List<String> params) {
@@ -304,6 +310,16 @@ public abstract class LogicalTypeAnnotation {
     return ListLogicalTypeAnnotation.INSTANCE;
   }
 
+  /**
+   * Experimental fixed-size VECTOR logical type.
+   * <p>
+   * The current parquet-java implementation supports the proposed 3-level VECTOR shape but intentionally limits
+   * elements to primitive types while the experimental encoding is being validated.
+   */
+  public static VectorLogicalTypeAnnotation vectorType() {
+    return VectorLogicalTypeAnnotation.INSTANCE;
+  }
+
   public static VariantLogicalTypeAnnotation variantType(byte specVersion) {
     return new VariantLogicalTypeAnnotation(specVersion);
   }
@@ -490,6 +506,45 @@ public abstract class LogicalTypeAnnotation {
     @Override
     public boolean equals(Object obj) {
       return obj instanceof ListLogicalTypeAnnotation;
+    }
+
+    @Override
+    public int hashCode() {
+      // This type doesn't have any parameters, thus using class hashcode
+      return getClass().hashCode();
+    }
+  }
+
+  public static class VectorLogicalTypeAnnotation extends LogicalTypeAnnotation {
+    private static final VectorLogicalTypeAnnotation INSTANCE = new VectorLogicalTypeAnnotation();
+
+    private VectorLogicalTypeAnnotation() {}
+
+    /**
+     * API Should be considered private
+     *
+     * @return the original type
+     * @deprecated Please use the LogicalTypeAnnotation itself
+     */
+    @Override
+    @Deprecated
+    public OriginalType toOriginalType() {
+      return null;
+    }
+
+    @Override
+    public <T> Optional<T> accept(LogicalTypeAnnotationVisitor<T> logicalTypeAnnotationVisitor) {
+      return logicalTypeAnnotationVisitor.visit(this);
+    }
+
+    @Override
+    LogicalTypeToken getType() {
+      return LogicalTypeToken.VECTOR;
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+      return obj instanceof VectorLogicalTypeAnnotation;
     }
 
     @Override
@@ -1360,6 +1415,10 @@ public abstract class LogicalTypeAnnotation {
     }
 
     default Optional<T> visit(ListLogicalTypeAnnotation listLogicalType) {
+      return empty();
+    }
+
+    default Optional<T> visit(VectorLogicalTypeAnnotation vectorLogicalType) {
       return empty();
     }
 
