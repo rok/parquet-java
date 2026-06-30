@@ -35,6 +35,7 @@ import org.apache.parquet.column.page.PageWriteStore;
 import org.apache.parquet.column.page.PageWriter;
 import org.apache.parquet.column.values.bloomfilter.BloomFilterWriteStore;
 import org.apache.parquet.column.values.bloomfilter.BloomFilterWriter;
+import org.apache.parquet.io.ParquetEncodingException;
 import org.apache.parquet.schema.MessageType;
 
 /**
@@ -214,14 +215,33 @@ abstract class ColumnWriteStoreBase implements ColumnWriteStore {
 
   @Override
   public void close() {
-    flush(); // calling flush() here to keep it consistent with the behavior before merging with master
-    for (ColumnWriterBase memColumn : columns.values()) {
-      memColumn.close();
+    try {
+      // calling flush() here to keep it consistent with the behavior before merging with master
+      if (!statusManager.isAborted()) {
+        flush();
+      }
+    } finally {
+      for (ColumnWriterBase memColumn : columns.values()) {
+        memColumn.close();
+      }
     }
   }
 
   @Override
+  public void abort() {
+    statusManager.abort();
+  }
+
+  @Override
   public void endRecord() {
+    for (ColumnWriterBase writer : columns.values()) {
+      try {
+        writer.validateRecordBoundary();
+      } catch (ParquetEncodingException e) {
+        statusManager.abort();
+        throw e;
+      }
+    }
     ++rowCount;
     if (rowCount >= rowCountForNextSizeCheck) {
       sizeCheck();
@@ -236,12 +256,20 @@ abstract class ColumnWriteStoreBase implements ColumnWriteStore {
       long usedMem = writer.getCurrentPageBufferedSize();
       long rows = rowCount - writer.getRowsWrittenSoFar();
       long remainingMem = props.getPageSizeThreshold() - usedMem;
-      if (remainingMem <= thresholdTolerance
+      boolean wantFlush = remainingMem <= thresholdTolerance
           || rows >= pageRowCountLimit
-          || writer.getValueCount() >= props.getPageValueCountThreshold()) {
+          || writer.getValueCount() >= props.getPageValueCountThreshold();
+      // Never cut a page mid-vector. isAtVectorBoundary() is always true today (sizeCheck runs at endRecord);
+      // the guard defends the whole-vector page invariant if sizeCheck() is ever called mid-record.
+      if (wantFlush && writer.isAtVectorBoundary()) {
         writer.writePage();
         remainingMem = props.getPageSizeThreshold();
       } else {
+        if (wantFlush) {
+          // Flush deferred mid-vector: treat the page as just-flushed so the rowsToFillPage estimate stays
+          // sane.
+          remainingMem = props.getPageSizeThreshold();
+        }
         rowCountForNextRowCountCheck =
             min(rowCountForNextRowCountCheck, writer.getRowsWrittenSoFar() + pageRowCountLimit);
       }

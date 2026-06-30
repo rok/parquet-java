@@ -35,37 +35,25 @@
   <description>Parquet-mr related java classes to use the parquet-format thrift structures.</description>
 
   <properties>
-    <parquet.thrift.path>${project.build.directory}/parquet-format-thrift</parquet.thrift.path>
+    <!--
+      EXPERIMENTAL: the thrift IDL is vendored under src/main/thrift instead of
+      being unpacked from the parquet-format ${parquet.format.version} jar. This
+      lets us carry the not-yet-ratified VECTOR logical/repetition type and
+      SchemaElement.vector_length (field id 11) additions. The vendored copy is
+      parquet-format ${parquet.format.version}'s parquet.thrift plus those
+      additions.
+
+      TODO: remove this vendored IDL and restore the maven-dependency-plugin
+      'unpack' of parquet.thrift from the parquet-format jar once VECTOR is
+      ratified in apache/parquet-format. The vendored copy is parquet-format
+      ${parquet.format.version}'s parquet.thrift plus the VECTOR additions and
+      must be re-vendored by hand whenever parquet.format.version is bumped.
+    -->
+    <parquet.thrift.path>${basedir}/src/main/thrift</parquet.thrift.path>
   </properties>
 
   <build>
     <plugins>
-      <!-- Getting the parquet-format thrift file -->
-       <plugin>
-         <groupId>org.apache.maven.plugins</groupId>
-         <artifactId>maven-dependency-plugin</artifactId>
-         <executions>
-           <execution>
-             <id>unpack</id>
-             <phase>initialize</phase>
-             <goals>
-               <goal>unpack</goal>
-             </goals>
-             <configuration>
-               <artifactItems>
-                 <artifactItem>
-                   <groupId>org.apache.parquet</groupId>
-                   <artifactId>parquet-format</artifactId>
-                   <version>${parquet.format.version}</version>
-                   <type>jar</type>
-                 </artifactItem>
-               </artifactItems>
-               <includes>parquet.thrift</includes>
-               <outputDirectory>${parquet.thrift.path}</outputDirectory>
-             </configuration>
-           </execution>
-         </executions>
-       </plugin>
       <!-- thrift -->
       <plugin>
         <groupId>org.apache.thrift</groupId>

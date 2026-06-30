@@ -561,6 +561,7 @@ public final class PrimitiveType extends Type {
       ID id,
       ColumnOrder columnOrder) {
     super(name, repetition, originalType, decimalMeta, id);
+    checkPrimitiveShape(repetition, getLogicalTypeAnnotation(), name);
     this.primitive = primitive;
     this.length = length;
     this.decimalMeta = decimalMeta;
@@ -600,6 +601,7 @@ public final class PrimitiveType extends Type {
       ID id,
       ColumnOrder columnOrder) {
     super(name, repetition, logicalTypeAnnotation, id);
+    checkPrimitiveShape(repetition, logicalTypeAnnotation, name);
     this.primitive = primitive;
     this.length = length;
     if (logicalTypeAnnotation instanceof LogicalTypeAnnotation.DecimalLogicalTypeAnnotation) {
@@ -617,6 +619,18 @@ public final class PrimitiveType extends Type {
           : ColumnOrder.typeDefined();
     }
     this.columnOrder = requireValidColumnOrder(columnOrder);
+  }
+
+  private static void checkPrimitiveShape(
+      Repetition repetition, LogicalTypeAnnotation logicalTypeAnnotation, String name) {
+    if (repetition == Repetition.VECTOR) {
+      throw new IllegalArgumentException(
+          "VECTOR repetition is only valid on the middle group of a VECTOR logical type, not on primitive "
+              + name);
+    }
+    if (logicalTypeAnnotation instanceof LogicalTypeAnnotation.VectorLogicalTypeAnnotation) {
+      throw new IllegalArgumentException("VECTOR logical type is only valid on groups, not on primitive " + name);
+    }
   }
 
   private ColumnOrder requireValidColumnOrder(ColumnOrder columnOrder) {

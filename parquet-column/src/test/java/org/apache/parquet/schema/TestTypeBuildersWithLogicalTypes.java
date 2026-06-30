@@ -58,6 +58,10 @@ public class TestTypeBuildersWithLogicalTypes {
     PrimitiveType f3 = Types.optional(INT32).named("f3");
     String name = "group";
     for (Repetition repetition : Repetition.values()) {
+      // VECTOR groups require vectorLength and a specific shape; covered by TestVectorType.
+      if (repetition == Repetition.VECTOR) {
+        continue;
+      }
       GroupType expected = new GroupType(repetition, name, f1, new GroupType(repetition, "g1", f2, f3));
       GroupType built = Types.buildGroup(repetition)
           .addField(f1)

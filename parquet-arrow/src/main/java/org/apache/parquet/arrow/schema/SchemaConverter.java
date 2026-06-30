@@ -90,16 +90,32 @@ public class SchemaConverter {
   // Indicates if Int96 should be converted to Arrow Timestamp
   private final boolean convertInt96ToArrowTimestamp;
 
+  // EXPERIMENTAL: encode an eligible top-level FixedSizeList as a Parquet VECTOR group (else fall back to LIST).
+  private final boolean vectorEncoding;
+
   /**
    * For when we'll need this to be configurable
    */
   public SchemaConverter() {
-    this(false);
+    this(false, false);
   }
 
   // TODO(PARQUET-1511): pass the parameters in a configuration object
   public SchemaConverter(final boolean convertInt96ToArrowTimestamp) {
+    this(convertInt96ToArrowTimestamp, false);
+  }
+
+  /**
+   * EXPERIMENTAL: {@code vectorEncoding} encodes eligible top-level non-nullable {@code FixedSizeList} columns as
+   * Parquet 3-level VECTOR groups (nested ones stay LIST). It only affects {@link #fromArrow(Schema)};
+   * {@link #fromParquet(MessageType)} always decodes a VECTOR group back to a {@code FixedSizeList}.
+   *
+   * @param convertInt96ToArrowTimestamp whether INT96 should be converted to an Arrow timestamp
+   * @param vectorEncoding               whether to encode eligible {@code FixedSizeList} columns as VECTOR groups
+   */
+  public SchemaConverter(final boolean convertInt96ToArrowTimestamp, final boolean vectorEncoding) {
     this.convertInt96ToArrowTimestamp = convertInt96ToArrowTimestamp;
+    this.vectorEncoding = vectorEncoding;
   }
 
   /**
@@ -110,10 +126,62 @@ public class SchemaConverter {
    */
   public SchemaMapping fromArrow(Schema arrowSchema) {
     List<Field> fields = arrowSchema.getFields();
-    List<TypeMapping> parquetFields = fromArrow(fields);
+    List<TypeMapping> parquetFields = fromArrowTopLevel(fields);
     MessageType parquetType =
         addToBuilder(parquetFields, Types.buildMessage()).named("root");
     return new SchemaMapping(arrowSchema, parquetType, parquetFields);
+  }
+
+  /** Maps the top-level Arrow fields, considering VECTOR encoding only here (never for nested fields). */
+  private List<TypeMapping> fromArrowTopLevel(List<Field> fields) {
+    List<TypeMapping> result = new ArrayList<>(fields.size());
+    for (Field field : fields) {
+      TypeMapping mapping = null;
+      if (vectorEncoding && field.getType() instanceof ArrowType.FixedSizeList) {
+        mapping = tryVector(field);
+      }
+      result.add(mapping != null ? mapping : fromArrow(field));
+    }
+    return result;
+  }
+
+  /**
+   * Maps an eligible top-level {@code FixedSizeList} to a Parquet 3-level VECTOR group, or returns {@code null}
+   * (LIST fallback) when ineligible: nullable list/element, non-positive size, or non-fixed-width element.
+   */
+  private TypeMapping tryVector(Field field) {
+    ArrowType.FixedSizeList fsl = (ArrowType.FixedSizeList) field.getType();
+    int n = fsl.getListSize();
+    List<Field> children = field.getChildren();
+    if (field.isNullable() || n <= 0 || children.size() != 1) {
+      return null;
+    }
+    Field child = children.get(0);
+    if (child.isNullable()) {
+      return null;
+    }
+    TypeMapping childMapping = fromArrow(child, "element");
+    Type childType = childMapping.getParquetType();
+    if (!childType.isPrimitive()) {
+      return null;
+    }
+    PrimitiveType element = childType.asPrimitiveType();
+    // BINARY is variable-width: not eligible for a fixed-stride VECTOR.
+    if (element.getPrimitiveTypeName() == BINARY) {
+      return null;
+    }
+    Types.VectorBuilder<GroupType> builder = Types.vector(element.getPrimitiveTypeName(), n);
+    if (element.getPrimitiveTypeName() == FIXED_LEN_BYTE_ARRAY) {
+      builder.length(element.getTypeLength());
+    }
+    if (element.getLogicalTypeAnnotation() != null) {
+      builder.elementAs(element.getLogicalTypeAnnotation());
+    }
+    GroupType vector = builder.named(field.getName());
+    Type actualElement = vector.getType("list").asGroupType().getType("element");
+    TypeMapping elementMapping =
+        new PrimitiveTypeMapping(childMapping.getArrowField(), actualElement.asPrimitiveType());
+    return vectorMapping(field, vector, elementMapping);
   }
 
   private <T> GroupBuilder<T> addToBuilder(List<TypeMapping> parquetFields, GroupBuilder<T> builder) {
@@ -396,7 +464,8 @@ public class SchemaConverter {
   }
 
   /**
-   * Creates an Arrow Schema from an Parquet one and returns the mapping
+   * Creates an Arrow Schema from an Parquet one and returns the mapping. A Parquet VECTOR group is always decoded
+   * back to a {@code FixedSizeList} (independent of {@code vectorEncoding}).
    *
    * @param parquetSchema the provided Parquet Schema
    * @return the mapping between the 2
@@ -451,6 +520,38 @@ public class SchemaConverter {
     }
   }
 
+  private TypeMapping vectorMapping(Field arrowField, GroupType vectorType, TypeMapping elementMapping) {
+    GroupType vectorGroup = vectorType.getType("list").asGroupType();
+    TypeMapping vectorGroupMapping = new StructTypeMapping(
+        elementMapping.getArrowField(), vectorGroup, Collections.singletonList(elementMapping));
+    return new StructTypeMapping(arrowField, vectorType, Collections.singletonList(vectorGroupMapping));
+  }
+
+  /**
+   * Maps a Parquet 3-level VECTOR group back to an Arrow {@code FixedSizeList}.
+   */
+  private TypeMapping fromParquetVector(GroupType type, String name) {
+    if (type.getFieldCount() != 1
+        || !"list".equals(type.getType(0).getName())
+        || !type.getType(0).isRepetition(Repetition.VECTOR)) {
+      throw new IllegalArgumentException("invalid VECTOR type: " + type);
+    }
+    GroupType vectorGroup = type.getType(0).asGroupType();
+    int n = vectorGroup.getVectorLength();
+    if (n <= 0
+        || vectorGroup.getFieldCount() != 1
+        || !"element".equals(vectorGroup.getType(0).getName())) {
+      throw new IllegalArgumentException("invalid VECTOR type: " + type);
+    }
+    Type element = vectorGroup.getType(0);
+    TypeMapping elementMapping = fromParquet(element, "element", element.getRepetition());
+    FieldType fieldType = type.isRepetition(OPTIONAL)
+        ? FieldType.nullable(new ArrowType.FixedSizeList(n))
+        : FieldType.notNullable(new ArrowType.FixedSizeList(n));
+    Field arrowField = new Field(name, fieldType, Collections.singletonList(elementMapping.getArrowField()));
+    return vectorMapping(arrowField, type, elementMapping);
+  }
+
   /**
    * @param type parquet types
    * @param name overrides parquet.getName()
@@ -484,6 +585,12 @@ public class SchemaConverter {
                   FieldType.nullable(new ArrowType.List()),
                   Collections.singletonList(child.getArrowField()));
               return of(new ListTypeMapping(arrowField, list3Levels, child));
+            }
+
+            @Override
+            public Optional<TypeMapping> visit(
+                LogicalTypeAnnotation.VectorLogicalTypeAnnotation vectorLogicalType) {
+              return of(fromParquetVector(type, name));
             }
 
             @Override
@@ -523,6 +630,7 @@ public class SchemaConverter {
             if (type.isRepetition(OPTIONAL)) {
               field = Field.nullable(name, arrowType);
             } else {
+              // REQUIRED elements are non-nullable.
               field = Field.notNullable(name, arrowType);
             }
             return new PrimitiveTypeMapping(field, type);
@@ -795,7 +903,24 @@ public class SchemaConverter {
         if (parquetField.isPrimitive()) {
           throw new IllegalArgumentException("Parquet type not a group: " + parquetField);
         }
-        List3Levels list3Levels = new List3Levels(parquetField.asGroupType());
+        GroupType parquetGroup = parquetField.asGroupType();
+        if (type instanceof ArrowType.FixedSizeList
+            && parquetGroup.getLogicalTypeAnnotation()
+                instanceof LogicalTypeAnnotation.VectorLogicalTypeAnnotation) {
+          GroupType vectorGroup = parquetGroup.getType("list").asGroupType();
+          int arrowListSize = ((ArrowType.FixedSizeList) type).getListSize();
+          if (arrowListSize != vectorGroup.getVectorLength()) {
+            throw new IllegalArgumentException("Arrow FixedSizeList size does not match VECTOR length: "
+                + arrowListSize + " != " + vectorGroup.getVectorLength());
+          }
+          if (arrowField.isNullable() != parquetGroup.isRepetition(OPTIONAL)) {
+            throw new IllegalArgumentException(
+                "Arrow and Parquet VECTOR nullability differ: " + parquetGroup);
+          }
+          TypeMapping element = map(arrowChild, vectorGroup.getType("element"));
+          return vectorMapping(arrowField, parquetGroup, element);
+        }
+        List3Levels list3Levels = new List3Levels(parquetGroup);
         if (arrowField.getChildren().size() != 1) {
           throw new IllegalArgumentException("invalid arrow list: " + arrowField);
         }

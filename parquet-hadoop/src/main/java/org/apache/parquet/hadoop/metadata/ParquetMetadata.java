@@ -18,6 +18,7 @@
  */
 package org.apache.parquet.hadoop.metadata;
 
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectWriter;
 import com.fasterxml.jackson.databind.SerializationFeature;
@@ -25,6 +26,9 @@ import java.io.IOException;
 import java.io.StringReader;
 import java.io.StringWriter;
 import java.util.List;
+import org.apache.parquet.column.ColumnDescriptor;
+import org.apache.parquet.schema.GroupType;
+import org.apache.parquet.schema.PrimitiveType;
 
 /**
  * Metadata block stored in the footer of the file
@@ -32,8 +36,15 @@ import java.util.List;
  */
 public class ParquetMetadata {
 
-  private static final ObjectMapper objectMapper =
-      new ObjectMapper().configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false);
+  // Keep the experimental VECTOR accessors out of the footer JSON so the format stays stable.
+  @JsonIgnoreProperties({"vectorLength", "vectorColumn"})
+  private abstract static class VectorAccessorsIgnoreMixin {}
+
+  private static final ObjectMapper objectMapper = new ObjectMapper()
+      .configure(SerializationFeature.FAIL_ON_EMPTY_BEANS, false)
+      .addMixIn(GroupType.class, VectorAccessorsIgnoreMixin.class)
+      .addMixIn(PrimitiveType.class, VectorAccessorsIgnoreMixin.class)
+      .addMixIn(ColumnDescriptor.class, VectorAccessorsIgnoreMixin.class);
 
   /**
    * @param parquetMetaData an instance of parquet metadata to convert

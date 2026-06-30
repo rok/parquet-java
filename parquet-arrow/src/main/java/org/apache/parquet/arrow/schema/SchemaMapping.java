@@ -113,7 +113,7 @@ public class SchemaMapping {
   }
 
   /**
-   * mapping between two primitive types
+   * mapping between two primitive types.
    */
   public static class PrimitiveTypeMapping extends TypeMapping {
     public PrimitiveTypeMapping(Field arrowField, PrimitiveType parquetType) {

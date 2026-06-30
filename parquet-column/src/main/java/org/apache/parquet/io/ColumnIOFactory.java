@@ -77,13 +77,25 @@ public class ColumnIOFactory {
         if (requestedGroupType.containsField(type.getName())) {
           currentRequestedIndex = requestedGroupType.getFieldIndex(type.getName());
           currentRequestedType = requestedGroupType.getType(currentRequestedIndex);
-          if (currentRequestedType.getRepetition().isMoreRestrictiveThan(type.getRepetition())) {
+          if (currentRequestedType.getRepetition().isMoreRestrictiveThan(type.getRepetition())
+              || hasIncompatibleVectorShape(type, currentRequestedType)) {
             incompatibleSchema(type, currentRequestedType);
           }
           type.accept(this);
         }
       }
       current = oldIO;
+    }
+
+    private boolean hasIncompatibleVectorShape(Type fileType, Type requestedType) {
+      if (!fileType.isRepetition(Type.Repetition.VECTOR) && !requestedType.isRepetition(Type.Repetition.VECTOR)) {
+        return false;
+      }
+      if (fileType.isPrimitive() || requestedType.isPrimitive()) {
+        return true;
+      }
+      return fileType.asGroupType().getVectorLength()
+          != requestedType.asGroupType().getVectorLength();
     }
 
     @Override

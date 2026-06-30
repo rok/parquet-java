@@ -94,7 +94,7 @@ public final class MessageType extends GroupType {
     int maxRep = getMaxRepetitionLevel(path);
     int maxDef = getMaxDefinitionLevel(path);
     PrimitiveType type = getType(path).asPrimitiveType();
-    return new ColumnDescriptor(path, type, maxRep, maxDef);
+    return new ColumnDescriptor(path, type, maxRep, maxDef, vectorLengthOf(path));
   }
 
   public List<String[]> getPaths() {
@@ -108,9 +108,25 @@ public final class MessageType extends GroupType {
       // TODO: optimize this
       PrimitiveType primitiveType = getType(path).asPrimitiveType();
       columns.add(new ColumnDescriptor(
-          path, primitiveType, getMaxRepetitionLevel(path), getMaxDefinitionLevel(path)));
+          path,
+          primitiveType,
+          getMaxRepetitionLevel(path),
+          getMaxDefinitionLevel(path),
+          vectorLengthOf(path)));
     }
     return columns;
+  }
+
+  private int vectorLengthOf(String[] path) {
+    Type current = this;
+    int vectorLength = 0;
+    for (String name : path) {
+      current = current.asGroupType().getType(name);
+      if (current.isRepetition(Repetition.VECTOR)) {
+        vectorLength = current.asGroupType().getVectorLength();
+      }
+    }
+    return vectorLength;
   }
 
   @Override

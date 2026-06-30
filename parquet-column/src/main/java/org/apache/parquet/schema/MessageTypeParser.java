@@ -44,6 +44,8 @@ public class MessageTypeParser {
     private StringBuilder currentLine = new StringBuilder();
 
     public Tokenizer(String schemaString, String string) {
+      // '[' and ']' are not delimiters; the VECTOR length suffix "[768]" arrives as one token (see
+      // addPrimitiveType), leaving general tokenization unchanged.
       st = new StringTokenizer(schemaString, " ,;{}()\n\t=", true);
     }
 
@@ -117,9 +119,22 @@ public class MessageTypeParser {
     String t;
     String name = st.nextToken();
 
-    // Read annotation, if any.
+    // Read the VECTOR length suffix "[N]" on the middle group.
     String annotation = null;
     t = st.nextToken();
+    if (r == Repetition.VECTOR) {
+      String suffix;
+      int bracket = name.indexOf('[');
+      if (bracket > 0) {
+        suffix = name.substring(bracket);
+        name = name.substring(0, bracket);
+      } else {
+        suffix = t;
+        t = st.nextToken();
+      }
+      childBuilder.vectorLength(parseVectorLength(name, suffix, st));
+    }
+    // Read annotation, if any.
     if (t.equalsIgnoreCase("(")) {
       t = st.nextToken();
       if (isLogicalType(t)) {
@@ -181,8 +196,9 @@ public class MessageTypeParser {
 
     String name = st.nextToken();
 
-    // Read annotation, if any.
     t = st.nextToken();
+
+    // Read annotation, if any.
     OriginalType originalType = null;
     if (t.equalsIgnoreCase("(")) {
       t = st.nextToken();
@@ -236,6 +252,22 @@ public class MessageTypeParser {
     } catch (IllegalArgumentException e) {
       throw new IllegalArgumentException(
           "problem reading type: type = " + type + ", name = " + name + ", original type = " + originalType,
+          e);
+    }
+  }
+
+  private static int parseVectorLength(String name, String suffix, Tokenizer st) {
+    if (suffix.length() < 3 || suffix.charAt(0) != '[' || suffix.charAt(suffix.length() - 1) != ']') {
+      throw new IllegalArgumentException("expected a vector length suffix [N] for group '" + name + "' but got '"
+          + suffix + "' at " + st.getLocationString());
+    }
+    String vectorLengthToken = suffix.substring(1, suffix.length() - 1);
+    try {
+      return Integer.parseInt(vectorLengthToken);
+    } catch (NumberFormatException e) {
+      throw new IllegalArgumentException(
+          "invalid vector length '" + vectorLengthToken + "' for group '" + name + "' at "
+              + st.getLocationString(),
           e);
     }
   }

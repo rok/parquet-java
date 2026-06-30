@@ -45,8 +45,28 @@ public class PrimitiveColumnIO extends ColumnIO {
       int r, int d, String[] fieldPath, int[] fieldIndexPath, List<ColumnIO> repetition, List<ColumnIO> path) {
     super.setLevels(r, d, fieldPath, fieldIndexPath, repetition, path);
     PrimitiveType type = getType().asPrimitiveType();
-    this.columnDescriptor = new ColumnDescriptor(fieldPath, type, getRepetitionLevel(), getDefinitionLevel());
+    int vectorLength = vectorLengthOf(path);
+    if (vectorLength > 0 && getRepetitionLevel() > 0) {
+      // This implementation supports top-level/optional-parent vectors. Repeated ancestors need row accounting
+      // that
+      // combines repetition levels with the fixed vector stride and are intentionally rejected for now.
+      throw new InvalidRecordException("VECTOR field " + Arrays.toString(fieldPath)
+          + " must not have repeated ancestors: max repetition level " + getRepetitionLevel());
+    }
+    this.columnDescriptor =
+        new ColumnDescriptor(fieldPath, type, getRepetitionLevel(), getDefinitionLevel(), vectorLength);
     this.path = path.toArray(new ColumnIO[0]);
+  }
+
+  private static int vectorLengthOf(List<ColumnIO> path) {
+    int vectorLength = 0;
+    for (ColumnIO columnIO : path) {
+      Type type = columnIO.getType();
+      if (type.isRepetition(Type.Repetition.VECTOR)) {
+        vectorLength = type.asGroupType().getVectorLength();
+      }
+    }
+    return vectorLength;
   }
 
   @Override

@@ -32,11 +32,17 @@ import org.apache.parquet.column.values.ValuesWriter;
 import org.apache.parquet.column.values.bloomfilter.BloomFilterWriter;
 import org.apache.parquet.io.ParquetEncodingException;
 import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.Type.Repetition;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
  * Base implementation for {@link ColumnWriter} to be extended to specialize for V1 and V2 pages.
+ * <p>
+ * EXPERIMENTAL VECTOR contract: the caller must write exactly {@code vector_length} element slots per vector. A
+ * trailing partial vector is rejected by {@link #finalizeColumnChunk()};
+ * {@link org.apache.parquet.io.ValidatingRecordConsumer} enforces the exact per-vector count when validation is
+ * enabled.
  */
 abstract class ColumnWriterBase implements ColumnWriter {
   private static final Logger LOG = LoggerFactory.getLogger(ColumnWriterBase.class);
@@ -56,6 +62,18 @@ abstract class ColumnWriterBase implements ColumnWriter {
   private int pageRowCount;
   private StatusManager statusManager = StatusManager.create();
 
+  // EXPERIMENTAL: element slots per vector for a column under a VECTOR group, 0 otherwise.
+  private final int vectorLength;
+  // Definition level at which the VECTOR middle group is present, or -1 if this is not a VECTOR column.
+  private final int vectorGroupDefinitionLevel;
+  // Element values written into the current vector (0 at a vector boundary).
+  private int vectorCursor;
+  // Whole vector values written since the last record boundary.
+  private int vectorsWrittenInRecord;
+  // Present/absent state of the current vector stride. Used to reject corrupt mixed null/present vectors.
+  private boolean currentVectorPresent;
+  private int currentVectorAbsentDefinitionLevel;
+
   private final ColumnValueCollector collector;
 
   ColumnWriterBase(ColumnDescriptor path, PageWriter pageWriter, ParquetProperties props) {
@@ -69,6 +87,10 @@ abstract class ColumnWriterBase implements ColumnWriter {
       ParquetProperties props) {
     this.path = path;
     this.pageWriter = pageWriter;
+    this.vectorLength = path.getVectorLength();
+    this.vectorGroupDefinitionLevel = vectorLength > 0
+        ? path.getMaxDefinitionLevel() - (path.getPrimitiveType().isRepetition(Repetition.OPTIONAL) ? 1 : 0)
+        : -1;
 
     this.repetitionLevelColumn = createRLWriter(props, path);
     this.definitionLevelColumn = createDLWriter(props, path);
@@ -94,10 +116,85 @@ abstract class ColumnWriterBase implements ColumnWriter {
   }
 
   private void repetitionLevel(int repetitionLevel) {
+    if (vectorLength > 0 && repetitionLevel != 0) {
+      throw new ParquetEncodingException("VECTOR column " + path + " can not write repetition level "
+          + repetitionLevel + "; VECTOR columns must use repetition level 0");
+    }
     repetitionLevelColumn.writeInteger(repetitionLevel);
     assert pageRowCount == 0 ? repetitionLevel == 0 : true : "Every page shall start on record boundaries";
     if (repetitionLevel == 0) {
-      ++pageRowCount;
+      if (vectorLength > 0) {
+        // VECTOR rep level is always 0; a record boundary is reached every vector_length values.
+        if (++vectorCursor == vectorLength) {
+          ++pageRowCount;
+          ++vectorsWrittenInRecord;
+          vectorCursor = 0;
+        }
+      } else {
+        ++pageRowCount;
+      }
+    }
+  }
+
+  /**
+   * @return whether no partial vector is buffered (always true for non-vector columns). Used by the write store
+   *     to avoid splitting a vector across pages.
+   */
+  boolean isAtVectorBoundary() {
+    return vectorLength <= 0 || vectorCursor == 0;
+  }
+
+  /**
+   * Verifies that a vector column has exactly one whole vector value for the current record.
+   */
+  void validateRecordBoundary() {
+    if (vectorLength <= 0) {
+      return;
+    }
+    if (vectorCursor != 0) {
+      throw new ParquetEncodingException("VECTOR column " + path + " ended record mid-vector: " + vectorCursor
+          + " of " + vectorLength + " element values written");
+    }
+    if (vectorsWrittenInRecord != 1) {
+      throw new ParquetEncodingException("VECTOR column " + path
+          + " must write exactly one vector per record, got " + vectorsWrittenInRecord);
+    }
+    vectorsWrittenInRecord = 0;
+  }
+
+  private void validateVectorDefinitionLevel(int definitionLevel, boolean writesValue) {
+    if (vectorLength <= 0) {
+      return;
+    }
+    int maxDefinitionLevel = path.getMaxDefinitionLevel();
+    if (definitionLevel < 0 || definitionLevel > maxDefinitionLevel) {
+      throw new ParquetEncodingException("VECTOR column " + path
+          + " has invalid definition level " + definitionLevel
+          + " (max definition level " + maxDefinitionLevel + ")");
+    }
+    if (writesValue && definitionLevel != maxDefinitionLevel) {
+      throw new ParquetEncodingException("VECTOR column " + path
+          + " can not write a non-null element at definition level " + definitionLevel
+          + " (max definition level " + maxDefinitionLevel + ")");
+    }
+    if (!writesValue && definitionLevel >= maxDefinitionLevel) {
+      throw new ParquetEncodingException("VECTOR column " + path
+          + " can not write a null element at definition level " + definitionLevel
+          + " (max definition level " + maxDefinitionLevel + ")");
+    }
+
+    boolean slotVectorPresent = definitionLevel >= vectorGroupDefinitionLevel;
+    if (vectorCursor == 0) {
+      currentVectorPresent = slotVectorPresent;
+      currentVectorAbsentDefinitionLevel = slotVectorPresent ? -1 : definitionLevel;
+    } else if (slotVectorPresent != currentVectorPresent
+        || (!slotVectorPresent && definitionLevel != currentVectorAbsentDefinitionLevel)) {
+      throw new ParquetEncodingException("VECTOR column " + path
+          + " has inconsistent definition levels within one vector: first slot "
+          + (currentVectorPresent
+              ? "present"
+              : "absent at definition level " + currentVectorAbsentDefinitionLevel)
+          + ", next slot has definition level " + definitionLevel);
     }
   }
 
@@ -111,6 +208,7 @@ abstract class ColumnWriterBase implements ColumnWriter {
   public void writeNull(int repetitionLevel, int definitionLevel) {
     if (DEBUG) log(null, repetitionLevel, definitionLevel);
     try {
+      validateVectorDefinitionLevel(definitionLevel, false);
       repetitionLevel(repetitionLevel);
       definitionLevel(definitionLevel);
       collector.writeNull(repetitionLevel, definitionLevel);
@@ -148,6 +246,7 @@ abstract class ColumnWriterBase implements ColumnWriter {
   public void write(double value, int repetitionLevel, int definitionLevel) {
     if (DEBUG) log(value, repetitionLevel, definitionLevel);
     try {
+      validateVectorDefinitionLevel(definitionLevel, true);
       repetitionLevel(repetitionLevel);
       definitionLevel(definitionLevel);
       dataColumn.writeDouble(value);
@@ -170,6 +269,7 @@ abstract class ColumnWriterBase implements ColumnWriter {
   public void write(float value, int repetitionLevel, int definitionLevel) {
     if (DEBUG) log(value, repetitionLevel, definitionLevel);
     try {
+      validateVectorDefinitionLevel(definitionLevel, true);
       repetitionLevel(repetitionLevel);
       definitionLevel(definitionLevel);
       dataColumn.writeFloat(value);
@@ -192,6 +292,7 @@ abstract class ColumnWriterBase implements ColumnWriter {
   public void write(Binary value, int repetitionLevel, int definitionLevel) {
     if (DEBUG) log(value, repetitionLevel, definitionLevel);
     try {
+      validateVectorDefinitionLevel(definitionLevel, true);
       repetitionLevel(repetitionLevel);
       definitionLevel(definitionLevel);
       dataColumn.writeBytes(value);
@@ -214,6 +315,7 @@ abstract class ColumnWriterBase implements ColumnWriter {
   public void write(boolean value, int repetitionLevel, int definitionLevel) {
     if (DEBUG) log(value, repetitionLevel, definitionLevel);
     try {
+      validateVectorDefinitionLevel(definitionLevel, true);
       repetitionLevel(repetitionLevel);
       definitionLevel(definitionLevel);
       dataColumn.writeBoolean(value);
@@ -236,6 +338,7 @@ abstract class ColumnWriterBase implements ColumnWriter {
   public void write(int value, int repetitionLevel, int definitionLevel) {
     if (DEBUG) log(value, repetitionLevel, definitionLevel);
     try {
+      validateVectorDefinitionLevel(definitionLevel, true);
       repetitionLevel(repetitionLevel);
       definitionLevel(definitionLevel);
       dataColumn.writeInteger(value);
@@ -258,6 +361,7 @@ abstract class ColumnWriterBase implements ColumnWriter {
   public void write(long value, int repetitionLevel, int definitionLevel) {
     if (DEBUG) log(value, repetitionLevel, definitionLevel);
     try {
+      validateVectorDefinitionLevel(definitionLevel, true);
       repetitionLevel(repetitionLevel);
       definitionLevel(definitionLevel);
       dataColumn.writeLong(value);
@@ -277,6 +381,12 @@ abstract class ColumnWriterBase implements ColumnWriter {
     if (statusManager.isAborted()) {
       // We are aborting -> nothing to be done
       return;
+    }
+    // Fail fast on a trailing partial vector rather than writing a file the reader will reject.
+    if (!isAtVectorBoundary()) {
+      statusManager.abort();
+      throw new ParquetEncodingException("VECTOR column " + path + " ended mid-vector: " + vectorCursor + " of "
+          + vectorLength + " element values written for the final vector");
     }
     try {
       final DictionaryPage dictionaryPage = dataColumn.toDictPageAndClose();

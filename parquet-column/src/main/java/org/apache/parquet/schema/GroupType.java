@@ -36,6 +36,8 @@ public class GroupType extends Type {
 
   private final List<Type> fields;
   private final Map<String, Integer> indexByName;
+  // EXPERIMENTAL: element slots per parent occurrence when repetition is VECTOR, 0 otherwise.
+  private final int vectorLength;
 
   /**
    * @param repetition OPTIONAL, REPEATED, REQUIRED
@@ -105,8 +107,15 @@ public class GroupType extends Type {
    * @param id           the id of the field
    */
   GroupType(Repetition repetition, String name, OriginalType originalType, List<Type> fields, ID id) {
+    this(repetition, name, originalType, fields, id, 0);
+  }
+
+  GroupType(
+      Repetition repetition, String name, OriginalType originalType, List<Type> fields, ID id, int vectorLength) {
     super(name, repetition, originalType, id);
+    checkGroupShape(repetition, name, getLogicalTypeAnnotation(), fields, vectorLength);
     this.fields = fields;
+    this.vectorLength = vectorLength;
     this.indexByName = new HashMap<>();
     for (int i = 0; i < fields.size(); i++) {
       indexByName.put(fields.get(i).getName(), i);
@@ -115,12 +124,99 @@ public class GroupType extends Type {
 
   GroupType(
       Repetition repetition, String name, LogicalTypeAnnotation logicalTypeAnnotation, List<Type> fields, ID id) {
+    this(repetition, name, logicalTypeAnnotation, fields, id, 0);
+  }
+
+  GroupType(
+      Repetition repetition,
+      String name,
+      LogicalTypeAnnotation logicalTypeAnnotation,
+      List<Type> fields,
+      ID id,
+      int vectorLength) {
     super(name, repetition, logicalTypeAnnotation, id);
+    checkGroupShape(repetition, name, logicalTypeAnnotation, fields, vectorLength);
     this.fields = fields;
+    this.vectorLength = vectorLength;
     this.indexByName = new HashMap<>();
     for (int i = 0; i < fields.size(); i++) {
       indexByName.put(fields.get(i).getName(), i);
     }
+  }
+
+  private static void checkGroupShape(
+      Repetition repetition,
+      String name,
+      LogicalTypeAnnotation logicalTypeAnnotation,
+      List<Type> fields,
+      int vectorLength) {
+    if (repetition == Repetition.VECTOR) {
+      if (vectorLength <= 0) {
+        throw new IllegalArgumentException(
+            "VECTOR repetition requires a positive vectorLength on group " + name + ": " + vectorLength);
+      }
+      if (logicalTypeAnnotation != null) {
+        throw new IllegalArgumentException("VECTOR repetition group must not have a logical type: " + name);
+      }
+      if (fields.size() != 1 || !"element".equals(fields.get(0).getName())) {
+        throw new IllegalArgumentException(
+            "VECTOR repetition group " + name + " must contain exactly one field named element");
+      }
+      Type element = fields.get(0);
+      if (element.isRepetition(Repetition.REPEATED) || element.isRepetition(Repetition.VECTOR)) {
+        throw new IllegalArgumentException("VECTOR element must be required or optional: " + element);
+      }
+      if (!element.isPrimitive()) {
+        throw new IllegalArgumentException(
+            "VECTOR elements are limited to primitive types for now: " + element);
+      }
+      if (containsRepeatedField(element)) {
+        throw new IllegalArgumentException(
+            "Repeated fields are not allowed inside VECTOR elements: " + element);
+      }
+    } else if (vectorLength != 0) {
+      throw new IllegalArgumentException("vectorLength can only be set on a VECTOR repetition group: " + name);
+    }
+
+    boolean isVectorLogicalType =
+        logicalTypeAnnotation instanceof LogicalTypeAnnotation.VectorLogicalTypeAnnotation;
+    if (isVectorLogicalType) {
+      if (repetition == Repetition.REPEATED) {
+        throw new IllegalArgumentException("VECTOR logical type cannot annotate a repeated group: " + name);
+      }
+      if (fields.size() != 1) {
+        throw new IllegalArgumentException("VECTOR logical type group must contain exactly one child: " + name);
+      }
+      Type child = fields.get(0);
+      if (child.isPrimitive()
+          || !"list".equals(child.getName())
+          || !child.isRepetition(Repetition.VECTOR)
+          || child.asGroupType().getVectorLength() <= 0) {
+        throw new IllegalArgumentException(
+            "VECTOR logical type group " + name + " must contain a VECTOR group named list");
+      }
+    }
+
+    for (Type field : fields) {
+      if (field.isRepetition(Repetition.VECTOR) && !isVectorLogicalType) {
+        throw new IllegalArgumentException("VECTOR repetition group " + field.getName()
+            + " must be the list child of a VECTOR logical type");
+      }
+    }
+  }
+
+  private static boolean containsRepeatedField(Type type) {
+    if (type.isRepetition(Repetition.REPEATED) || type.isRepetition(Repetition.VECTOR)) {
+      return true;
+    }
+    if (!type.isPrimitive()) {
+      for (Type child : type.asGroupType().getFields()) {
+        if (containsRepeatedField(child)) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   /**
@@ -129,7 +225,7 @@ public class GroupType extends Type {
    */
   @Override
   public GroupType withId(int id) {
-    return new GroupType(getRepetition(), getName(), getLogicalTypeAnnotation(), fields, new ID(id));
+    return new GroupType(getRepetition(), getName(), getLogicalTypeAnnotation(), fields, new ID(id), vectorLength);
   }
 
   /**
@@ -137,7 +233,7 @@ public class GroupType extends Type {
    * @return a group with the same attributes and new fields.
    */
   public GroupType withNewFields(List<Type> newFields) {
-    return new GroupType(getRepetition(), getName(), getLogicalTypeAnnotation(), newFields, getId());
+    return new GroupType(getRepetition(), getName(), getLogicalTypeAnnotation(), newFields, getId(), vectorLength);
   }
 
   /**
@@ -176,6 +272,13 @@ public class GroupType extends Type {
       throw new InvalidRecordException(name + " not found in " + this);
     }
     return i;
+  }
+
+  /**
+   * @return the number of element slots per parent occurrence for a {@link Repetition#VECTOR} group, or 0 otherwise
+   */
+  public int getVectorLength() {
+    return vectorLength;
   }
 
   /**
@@ -241,6 +344,7 @@ public class GroupType extends Type {
         .append(getRepetition().name().toLowerCase(Locale.ENGLISH))
         .append(" group ")
         .append(getName())
+        .append(isRepetition(Repetition.VECTOR) ? " [" + vectorLength + "]" : "")
         .append(
             getLogicalTypeAnnotation() == null
                 ? ""
@@ -276,7 +380,7 @@ public class GroupType extends Type {
    */
   @Override
   public int hashCode() {
-    return Objects.hash(getLogicalTypeAnnotation(), getFields());
+    return Objects.hash(super.hashCode(), getFields(), vectorLength);
   }
 
   /**
@@ -287,6 +391,7 @@ public class GroupType extends Type {
     return !otherType.isPrimitive()
         && super.equals(otherType)
         && Objects.equals(getLogicalTypeAnnotation(), otherType.getLogicalTypeAnnotation())
+        && vectorLength == otherType.asGroupType().getVectorLength()
         && getFields().equals(otherType.asGroupType().getFields());
   }
 
@@ -301,7 +406,7 @@ public class GroupType extends Type {
 
   @Override
   protected int getMaxDefinitionLevel(String[] path, int depth) {
-    int myVal = !isRepetition(Repetition.REQUIRED) ? 1 : 0;
+    int myVal = isRepetition(Repetition.OPTIONAL) || isRepetition(Repetition.REPEATED) ? 1 : 0;
     if (depth == path.length) {
       return myVal;
     }
@@ -347,6 +452,9 @@ public class GroupType extends Type {
     if (subType.isPrimitive()) {
       throw new InvalidRecordException(subType + " found: expected " + this);
     }
+    if (vectorLength != subType.asGroupType().getVectorLength()) {
+      throw new InvalidRecordException(subType + " found: expected " + this);
+    }
     List<Type> fields = subType.asGroupType().getFields();
     for (Type otherType : fields) {
       Type thisType = this.getType(otherType.getName());
@@ -381,12 +489,26 @@ public class GroupType extends Type {
       throw new IncompatibleSchemaModificationException(
           "can not merge primitive type " + toMerge + " into group type " + this);
     }
+    GroupType groupToMerge = toMerge.asGroupType();
+    boolean mergesVectorLogicalType = getLogicalTypeAnnotation()
+            instanceof LogicalTypeAnnotation.VectorLogicalTypeAnnotation
+        || groupToMerge.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.VectorLogicalTypeAnnotation;
+    if (mergesVectorLogicalType
+        && !Objects.equals(getLogicalTypeAnnotation(), groupToMerge.getLogicalTypeAnnotation())) {
+      throw new IncompatibleSchemaModificationException("can not merge type " + toMerge + " into " + this);
+    }
+    if (getRepetition() == Repetition.VECTOR || groupToMerge.getRepetition() == Repetition.VECTOR) {
+      if (getRepetition() != groupToMerge.getRepetition() || vectorLength != groupToMerge.getVectorLength()) {
+        throw new IncompatibleSchemaModificationException("can not merge type " + toMerge + " into " + this);
+      }
+    }
     return new GroupType(
         toMerge.getRepetition(),
         getName(),
         toMerge.getLogicalTypeAnnotation(),
-        mergeFields(toMerge.asGroupType()),
-        getId());
+        mergeFields(groupToMerge),
+        getId(),
+        groupToMerge.getVectorLength());
   }
 
   /**

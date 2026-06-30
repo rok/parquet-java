@@ -24,6 +24,7 @@ import static org.apache.parquet.column.ValuesType.REPETITION_LEVEL;
 import static org.apache.parquet.column.ValuesType.VALUES;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Objects;
 import org.apache.parquet.CorruptDeltaByteArrays;
 import org.apache.parquet.VersionParser.ParsedVersion;
@@ -447,6 +448,15 @@ abstract class ColumnReaderBase implements ColumnReader {
    */
   ColumnReaderBase(
       ColumnDescriptor path, PageReader pageReader, PrimitiveConverter converter, ParsedVersion writerVersion) {
+    this(path, pageReader, converter, writerVersion, -1L);
+  }
+
+  ColumnReaderBase(
+      ColumnDescriptor path,
+      PageReader pageReader,
+      PrimitiveConverter converter,
+      ParsedVersion writerVersion,
+      long rowCount) {
     this.path = Objects.requireNonNull(path, "path cannot be null");
     this.pageReader = Objects.requireNonNull(pageReader, "pageReader cannot be null");
     this.converter = Objects.requireNonNull(converter, "converter cannot be null");
@@ -460,6 +470,30 @@ abstract class ColumnReaderBase implements ColumnReader {
     this.totalValueCount = pageReader.getTotalValueCount();
     if (totalValueCount <= 0) {
       throw new ParquetDecodingException("totalValueCount '" + totalValueCount + "' <= 0");
+    }
+    // A VECTOR chunk's value count must match row_count * vector_length; otherwise the file is malformed.
+    int vectorLength = path.getVectorLength();
+    if (vectorLength > 0) {
+      validateVectorValueCount("column chunk", totalValueCount, rowCount, vectorLength);
+    }
+  }
+
+  private void validateVectorValueCount(String scope, long valueCount, long rowCount, int vectorLength) {
+    if (valueCount % vectorLength != 0) {
+      throw new ParquetDecodingException("VECTOR column " + Arrays.toString(path.getPath()) + " has " + valueCount
+          + " values in " + scope + ", not a whole multiple of vector_length " + vectorLength);
+    }
+    if (rowCount >= 0) {
+      if (rowCount > Long.MAX_VALUE / vectorLength) {
+        throw new ParquetDecodingException("VECTOR column " + Arrays.toString(path.getPath())
+            + " row_count * vector_length overflows in " + scope);
+      }
+      long expectedValueCount = rowCount * vectorLength;
+      if (valueCount != expectedValueCount) {
+        throw new ParquetDecodingException("VECTOR column " + Arrays.toString(path.getPath()) + " has "
+            + valueCount + " values in " + scope + ", expected " + expectedValueCount
+            + " for row_count " + rowCount + " and vector_length " + vectorLength);
+      }
     }
   }
 
@@ -675,6 +709,16 @@ abstract class ColumnReaderBase implements ColumnReader {
   private void readPage() {
     LOG.debug("loading page");
     DataPage page = pageReader.readPage();
+    // Each VECTOR page must also end on a whole-vector boundary. When a page row count is available, it must
+    // match value_count / vector_length as well.
+    int vectorLength = path.getVectorLength();
+    if (vectorLength > 0) {
+      validateVectorValueCount(
+          "page",
+          page.getValueCount(),
+          page.getIndexRowCount().map(Integer::longValue).orElse(-1L),
+          vectorLength);
+    }
     page.accept(new DataPage.Visitor<Void>() {
       @Override
       public Void visit(DataPageV1 dataPageV1) {

@@ -130,6 +130,10 @@ public class SimpleGroup extends Group {
 
   private void add(int fieldIndex, Primitive value) {
     Type type = schema.getType(fieldIndex);
+    if (!type.isPrimitive()) {
+      throw new IllegalArgumentException(
+          "field " + fieldIndex + " (" + type.getName() + ") is not a primitive field: " + type);
+    }
     List<Object> list = data[fieldIndex];
     if (!type.isRepetition(Type.Repetition.REPEATED) && !list.isEmpty()) {
       throw new IllegalStateException(
@@ -246,7 +250,20 @@ public class SimpleGroup extends Group {
 
   @Override
   public void add(int fieldIndex, Group value) {
-    data[fieldIndex].add(value);
+    Type type = schema.getType(fieldIndex);
+    List<Object> list = data[fieldIndex];
+    if (type.isRepetition(Type.Repetition.VECTOR)) {
+      int vectorLength = type.asGroupType().getVectorLength();
+      if (list.size() >= vectorLength) {
+        throw new IllegalStateException("field " + fieldIndex + " (" + type.getName()
+            + ") is a vector of length " + vectorLength + " and can not have more than " + vectorLength
+            + " values");
+      }
+    } else if (!type.isRepetition(Type.Repetition.REPEATED) && !list.isEmpty()) {
+      throw new IllegalStateException(
+          "field " + fieldIndex + " (" + type.getName() + ") can not have more than one value: " + list);
+    }
+    list.add(value);
   }
 
   @Override
